@@ -1,6 +1,9 @@
 import './style.css';
 import { Game } from './game';
 
+// style.css 已注入完成，解除 index.html 中的无样式兜底（FOUC 防护）
+document.documentElement.classList.add('styled');
+
 const canvas = document.getElementById('game') as HTMLCanvasElement;
 const startedAt = performance.now();
 const game = new Game(canvas);
