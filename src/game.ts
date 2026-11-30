@@ -975,11 +975,11 @@ export class Game {
     }, delay);
   }
 
-  /** 按难度折算编组数量；非首领编组保底 2 个，保证每一波敌人不止一个 */
+  /** 按难度折算编组数量；非首领编组保底 5 个，保证任意难度下每支编队都有足够的兵力 */
   private effectiveCount(group: SpawnGroup): number {
     const scale = DIFFICULTY_TUNING[this.difficulty].count;
     if (group.boss) return group.count;
-    return Math.max(2, Math.round(group.count * scale));
+    return Math.max(5, Math.round(group.count * scale));
   }
 
   private startWave(manual: boolean) {
@@ -1021,8 +1021,8 @@ export class Game {
     this.enemies.push({
       id: ++this.id, type: group.type, kind: cfg.kind, x: path.points[0].x, y: path.points[0].y,
       hp, maxHp: hp, armor: cfg.armor, speed: cfg.speed,
-      bounty: Math.round(cfg.bounty * (0.7 + 0.28 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) * hpMul - 1)))),
-      damage: cfg.damage, size: cfg.size * (group.boss ? 1.5 : 1),
+      bounty: Math.round(cfg.bounty * (0.85 + 0.25 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) * hpMul - 1)))),
+      damage: Math.max(1, Math.round(cfg.damage * Math.min(1, group.hpScale))), size: cfg.size * (group.boss ? 1.5 : 1),
       footprint: (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1),
       color: cfg.color, boss: !!group.boss,
       ability: cfg.ability,

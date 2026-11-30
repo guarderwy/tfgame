@@ -1,4 +1,4 @@
-import { ENEMY_CONFIG } from './config';
+import { difficultyScale, ENEMY_CONFIG } from './config';
 import type { EnemyType, LevelDef, LevelTheme, SpawnGroup, Wave } from './types';
 
 const g = (
@@ -60,22 +60,28 @@ const LANES_PER_LEVEL: Record<number, { ground: number; water: number }> = {
   30: { ground: 3, water: 3 },
 };
 
-// 逐关微调：先按统一曲线生成，再按关卡暴露出的局部偏差修正兵力/生命/首领
-// count 调兵力密度，hp 调单位血量，boss 只影响压轴首领
+// 逐关微调：统一生成器负责兵力与生命基线，这里只保留小幅关卡特色差异。
+// count 调兵力密度，hp 调整整波生命预算，boss 只影响压轴首领。
 const LEVEL_TUNING: Record<number, { count?: number; hp?: number; boss?: number }> = {
-  1: { count: 2.2, hp: 2.5 }, 2: { count: 1.8, hp: 2.8 }, 3: { count: 0.7 }, 4: { count: 1.45 },
-  5: { count: 0.75 }, 6: { count: 0.7 }, 7: { count: 0.95 }, 8: { count: 0.95 },
-  9: { count: 0.8 }, 10: { count: 0.85 }, 11: { count: 1.85, hp: 1.35 }, 12: { count: 0.9 },
-  13: { count: 1.25 }, 14: { count: 0.8 }, 15: { count: 0.7 }, 16: { count: 1.1 },
-  17: { count: 1.1 }, 18: { count: 0.38 }, 19: { count: 0.9 }, 20: { count: 0.85 },
-  21: { count: 0.65 }, 22: { count: 0.9 }, 23: { count: 0.78 }, 24: { count: 1.1 },
-  25: { count: 0.8 }, 26: { count: 0.95 }, 27: { count: 0.55 }, 28: { count: 0.6 },
-  29: { count: 0.85 }, 30: { count: 0.65 },
+  1: { count: 1.05, hp: 1.3 }, 2: { count: 1.0, hp: 1.25 }, 3: { count: 0.95, hp: 1.0 },
+  4: { count: 1.05, hp: 1.3 }, 5: { count: 0.95, hp: 1.0 }, 6: { count: 1.0, hp: 1.35 },
+  7: { count: 1.05, hp: 0.9 }, 8: { count: 1.0, hp: 0.75 }, 9: { count: 0.95, hp: 1.0 },
+  10: { count: 1.05, hp: 0.95 }, 11: { count: 1.1, hp: 1.2 }, 12: { count: 1.0, hp: 0.95 },
+  13: { count: 1.05, hp: 1.0 }, 14: { count: 1.0, hp: 1.6 }, 15: { count: 1.05, hp: 1.3 },
+  16: { count: 1.1, hp: 1.0 }, 17: { count: 1.05, hp: 1.0 }, 18: { count: 0.95, hp: 0.9 },
+  19: { count: 1.0, hp: 1.0 }, 20: { count: 1.05, hp: 1.0 }, 21: { count: 0.95, hp: 0.95 },
+  22: { count: 1.0, hp: 0.8 }, 23: { count: 1.05, hp: 0.8 }, 24: { count: 1.1, hp: 1.0 },
+  25: { count: 1.0, hp: 0.95 }, 26: { count: 1.05, hp: 0.95 }, 27: { count: 1.0, hp: 0.85 },
+  28: { count: 1.05, hp: 1.0 }, 29: { count: 1.05, hp: 1.0 }, 30: { count: 1.1, hp: 0.95, boss: 1.1 },
 };
 
-// 波次生成器：保证两条递进曲线
-//   1. 跨关卡：波次数量、兵种池、兵力预算随 level 增长，再叠加 difficultyScale 的生命放大
+const MIN_GROUP_COUNT = 5;
+const MAX_GROUP_COUNT = 14;
+
+// 波次生成器：保证三条递进曲线
+//   1. 跨关卡：波次数量、兵种池、兵力总量随 level 增长，再叠加 difficultyScale 的生命放大
 //   2. 关卡内：威胁上限随波次逐级放开，首波只有最弱兵种，压轴波覆盖本关全部兵种并附带首领
+//   3. 编组规模：每波按总兵力预算分配给各兵种，每个普通编组至少 5 个敌人，不再出现 2~3 人的小队
 function wavesFor(level: number): Wave[] {
   const waveCount = Math.min(12, 4 + Math.floor(level / 2));
   const pool = unlockedTypes(level);
@@ -89,7 +95,6 @@ function wavesFor(level: number): Wave[] {
   const water = byKind('water');
   const lanes = [ground, air, water].filter((list) => list.length > 0);
   const sortedThreats = pool.map((t) => THREAT[t]).sort((a, b) => a - b);
-  const maxThreat = sortedThreats[sortedThreats.length - 1];
   const seen = new Set<EnemyType>();
   const waves: Wave[] = [];
 
@@ -126,28 +131,39 @@ function wavesFor(level: number): Wave[] {
     }
     selected.forEach((type) => seen.add(type));
 
+    // 总兵力按关卡/波次递增，再按编组数分配；不足时以每组 5 个为硬下限
+    const waveBudget = Math.max(
+      selected.length * MIN_GROUP_COUNT,
+      Math.min(26, Math.round((6 + level / 4 + i * 0.9) * (tuning.count ?? 1))),
+    );
+    let remaining = waveBudget;
     const groups = selected.map((type, idx) => {
-      const threat = THREAT[type];
       const kind = ENEMY_CONFIG[type].kind;
       const lanesFor = kind === 'ground' ? laneInfo.ground : kind === 'water' ? laneInfo.water : 1;
-      // 兵力预算随关卡与波次双重递增；威胁越高的兵种数量越少
-      let count = threat <= 2.5
-        ? 5 + Math.floor(level / 10) + Math.floor(i * 0.7)
-        : threat <= 6
-          ? 3 + Math.floor(level / 12) + Math.floor(i / 2)
-          : 2 + Math.floor(level / 15) + Math.floor(i / 3);
-      // 多路线关卡按路线数分摊兵力，避免三地面三水道时总压力翻倍
-      // 保底 2 个：精锐单位经过低密度关卡系数折算后也不至于孤零零出场
-      count = Math.max(2, Math.round(count * (tuning.count ?? 1) / Math.sqrt(lanesFor)));
-      count = Math.min(20, count);
-      const interval = type === 'ship' || type === 'hovercraft' || type === 'destroyer' ? 1.5
-        : type === 'submarine' ? 1.2
-        : type === 'strider' || type === 'mech' || type === 'bomber' ? 2.1
-        : type === 'tank' ? 1.8
-        : type === 'drone' ? 0.7 : 0.85;
-      // 关卡内生命微调：首波 0.92 起步，逐波爬升，首领单独另算
-      const hpScale = (0.92 + i * 0.015) * (tuning.hp ?? 1);
-      return g(type, count, interval, idx * 0.9, idx % Math.max(1, lanesFor), hpScale);
+      const slots = selected.length - idx;
+      let count = idx === selected.length - 1
+        ? remaining
+        : Math.max(MIN_GROUP_COUNT, Math.round(remaining / slots));
+      count = Math.max(MIN_GROUP_COUNT, Math.min(MAX_GROUP_COUNT, count));
+      remaining -= count;
+      const interval = type === 'ship' || type === 'hovercraft' || type === 'destroyer' ? 1.8
+        : type === 'submarine' ? 1.5
+        : type === 'strider' || type === 'mech' || type === 'bomber' ? 2.4
+        : type === 'tank' ? 2
+        : type === 'drone' ? 1.1 : 1.3;
+      return g(type, count, interval, idx * 1.2, idx % Math.max(1, lanesFor), 1);
+    });
+
+    // 统一生命预算：人数提高后按整波总血量折算单体强度，避免后期变成血墙。
+    // 首领不参与折算，仍按关底强化规则单独生成。
+    const rawHp = groups.reduce((sum, item) => sum + item.count * ENEMY_CONFIG[item.type].hp, 0);
+    const targetHp = (1400 + level * 90 + i * (60 + level * 6)) * (tuning.hp ?? 1);
+    const baseScale = rawHp > 0 ? targetHp / (rawHp * difficultyScale(level)) : 1;
+    const hpCap = level <= 6 ? 5 : 3;
+    groups.forEach((item) => {
+      const threat = THREAT[item.type];
+      // 上限防止首波只有基础兵种时被预算公式放大成血墙
+      item.hpScale = Math.min(hpCap, baseScale * (threat >= 8 ? 1.12 : threat <= 2.5 ? 0.92 : 1));
     });
 
     if (boss) {
@@ -312,14 +328,14 @@ export const LEVELS: LevelDef[] = [
     waves: wavesFor(21),
   },
   {
-    id: 22, name: '霓虹街区', desc: '立体城市战场，双水道迫使火力分组覆盖。', gold: 570, lives: 32,
+    id: 22, name: '霓虹街区', desc: '立体城市战场，双水道迫使火力分组覆盖。', gold: 900, lives: 70,
     theme: theme({ ground: '#3f4551', path: '#7d8390', water: '#2c74a0', sky: '#222838', fog: '#222838', deco: 'city', ambient: 1.0, sun: 1.05, night: true }),
     ground: [[[0,1],[5,1],[5,7],[10,7],[10,13],[15,13],[15,4],[20,4],[20,8],[22,8],[22,7]],[[0,9],[3,9],[3,3],[8,3],[8,11],[13,11],[13,2],[18,2],[18,12],[22,12],[22,7]]],
     water: [[[0,14],[5,14],[5,11],[11,11],[11,13],[17,13],[17,9],[22,9],[22,13]],[[0,12],[4,12],[4,10],[10,10],[10,14],[16,14],[16,12],[22,12],[22,13]]],
     waves: wavesFor(22),
   },
   {
-    id: 23, name: '赤沙回廊', desc: '三段地面长廊，穿甲火力成为突破关键。', gold: 580, lives: 34,
+    id: 23, name: '赤沙回廊', desc: '三段地面长廊，穿甲火力成为突破关键。', gold: 700, lives: 38,
     theme: theme({ ground: '#634d33', path: '#a1814e', water: '#39788a', sky: '#402c1c', fog: '#402c1c', deco: 'desert', ambient: 1.15, sun: 1.3 }),
     ground: [[[0,1],[3,1],[3,6],[7,6],[7,13],[12,13],[12,3],[17,3],[17,9],[22,9],[22,7]],[[0,6],[5,6],[5,11],[10,11],[10,4],[15,4],[15,12],[20,12],[20,8],[22,8],[22,7]],[[0,14],[4,14],[4,9],[9,9],[9,2],[14,2],[14,14],[19,14],[19,11],[22,11],[22,7]]],
     water: [[[0,13],[7,13],[7,10],[13,10],[13,14],[19,14],[19,12],[22,12],[22,13]]],
@@ -347,7 +363,7 @@ export const LEVELS: LevelDef[] = [
     waves: wavesFor(26),
   },
   {
-    id: 27, name: '雨林枢纽', desc: '密林深处，多线穿插考验区域火力覆盖。', gold: 700, lives: 54,
+    id: 27, name: '雨林枢纽', desc: '密林深处，多线穿插考验区域火力覆盖。', gold: 850, lives: 60,
     theme: theme({ ground: '#315044', path: '#71836a', water: '#247a95', sky: '#1a3329', fog: '#1a3329', deco: 'forest', ambient: 1.1, sun: 0.95 }),
     ground: [[[0,3],[5,3],[5,10],[10,10],[10,2],[15,2],[15,11],[20,11],[20,6],[22,6],[22,7]],[[0,9],[4,9],[4,13],[9,13],[9,5],[14,5],[14,12],[19,12],[19,8],[22,8],[22,7]],[[0,14],[3,14],[3,7],[8,7],[8,13],[13,13],[13,6],[18,6],[18,10],[22,10],[22,7]]],
     water: [[[0,12],[6,12],[6,9],[12,9],[12,14],[18,14],[18,12],[22,12],[22,13]],[[0,11],[4,11],[4,8],[9,8],[9,13],[15,13],[15,10],[22,10],[22,13]]],

@@ -184,8 +184,8 @@ class Sim {
     this.enemies.push({
       id: ++this.id, type: group.type, kind: cfg.kind, x: path.points[0].x, y: path.points[0].y,
       hp, maxHp: hp, armor: cfg.armor, speed: cfg.speed,
-      bounty: Math.round(cfg.bounty * (0.7 + 0.28 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) - 1)))),
-      damage: cfg.damage, size: cfg.size * (group.boss ? 1.5 : 1),
+      bounty: Math.round(cfg.bounty * (0.85 + 0.25 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) - 1)))),
+      damage: Math.max(1, Math.round(cfg.damage * Math.min(1, group.hpScale))), size: cfg.size * (group.boss ? 1.5 : 1),
       footprint: (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1),
       color: cfg.color, boss: !!group.boss, ability: cfg.ability,
       dashTimer: cfg.ability === 'dash' ? 2 + this.rng() * 2 : 0,
