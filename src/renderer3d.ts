@@ -448,9 +448,43 @@ export class Renderer3D {
   private cinematicT = 0;
   private readonly cinematicTarget = new THREE.Vector3();
   private readonly onResize = () => this.resize();
+  private resizeObserver: ResizeObserver | null = null;
   private readonly onWheel = (e: WheelEvent) => {
     e.preventDefault();
     this.zoomBy(e.deltaY > 0 ? 1.09 : 0.91);
+  };
+  // 触屏手势：双指捏合缩放、双指旋转调整视角（单指点击/拖动由 Game 层处理）
+  private readonly activePointers = new Map<number, { x: number; y: number }>();
+  private pinchDist = 0;
+  private pinchAngle = 0;
+  private readonly onPointerDown = (e: PointerEvent) => {
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.activePointers.size === 2) {
+      const [a, b] = [...this.activePointers.values()];
+      this.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+      this.pinchAngle = Math.atan2(b.y - a.y, b.x - a.x);
+      this.canvas.setPointerCapture(e.pointerId);
+    }
+  };
+  private readonly onPointerGestureMove = (e: PointerEvent) => {
+    if (!this.activePointers.has(e.pointerId)) return;
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.activePointers.size !== 2 || this.pinchDist <= 0) return;
+    const [a, b] = [...this.activePointers.values()];
+    const dist = Math.hypot(a.x - b.x, a.y - b.y);
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    const scale = Math.max(0.9, Math.min(1.1, this.pinchDist / dist));
+    if (scale !== 1) this.zoomBy(scale);
+    let da = angle - this.pinchAngle;
+    if (da > Math.PI) da -= Math.PI * 2;
+    if (da < -Math.PI) da += Math.PI * 2;
+    if (Math.abs(da) > 0.02) this.rotateBy(-da);
+    this.pinchDist = dist;
+    this.pinchAngle = angle;
+  };
+  private readonly onPointerUp = (e: PointerEvent) => {
+    this.activePointers.delete(e.pointerId);
+    if (this.activePointers.size < 2) this.pinchDist = 0;
   };
   private clock = 0;
   private zoom = 1;
@@ -527,7 +561,15 @@ export class Renderer3D {
     this.composer.addPass(new OutputPass());
 
     window.addEventListener('resize', this.onResize);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(this.onResize);
+      this.resizeObserver.observe(canvas);
+    }
     canvas.addEventListener('wheel', this.onWheel, { passive: false });
+    canvas.addEventListener('pointerdown', this.onPointerDown);
+    canvas.addEventListener('pointermove', this.onPointerGestureMove);
+    canvas.addEventListener('pointerup', this.onPointerUp);
+    canvas.addEventListener('pointercancel', this.onPointerUp);
     this.resize();
   }
 
@@ -634,7 +676,12 @@ export class Renderer3D {
 
   destroy() {
     window.removeEventListener('resize', this.onResize);
+    this.resizeObserver?.disconnect();
     this.canvas.removeEventListener('wheel', this.onWheel);
+    this.canvas.removeEventListener('pointerdown', this.onPointerDown);
+    this.canvas.removeEventListener('pointermove', this.onPointerGestureMove);
+    this.canvas.removeEventListener('pointerup', this.onPointerUp);
+    this.canvas.removeEventListener('pointercancel', this.onPointerUp);
     this.weather.dispose();
     this.composer.dispose();
     this.bloomPass.dispose();
@@ -1491,26 +1538,30 @@ export class Renderer3D {
       case 'ship':
       case 'destroyer': {
         const len = e.type === 'destroyer' ? 1.9 : 1.6;
-        [-0.36, 0.36].forEach((x) => box(0.02, 0.08, len * 0.8, steel, x, 0.38, 0));
-        pulse.push(box(0.08, 0.012, len * 0.7, accent, 0, 0.34, 0));
-        box(0.32, 0.05, 0.02, trim, 0, 0.66, 0.02);
-        sph(0.07, lamp, 0, 0.78, -0.12);
-        box(0.22, 0.1, 0.12, accent, -0.24, 0.42, -0.6);
-        add(new THREE.CapsuleGeometry(0.08, 0.18, 4, 8), steel, 0.26, 0.46, -0.62, Math.PI / 2);
-        box(0.2, 0.14, 0.01, accent, 0, 1.18, -0.14);
+        const railY = e.type === 'destroyer' ? 0.4 : 0.32;
+        const railX = e.type === 'destroyer' ? 0.4 : 0.38;
+        [-railX, railX].forEach((x) => box(0.02, 0.08, len * 0.8, steel, x, railY, 0));
+        pulse.push(box(0.08, 0.012, len * 0.7, accent, 0, railY - 0.04, 0));
+        const trimY = e.type === 'destroyer' ? 0.85 : 0.47;
+        box(0.3, 0.05, 0.02, trim, 0, trimY, e.type === 'destroyer' ? 0.24 : 0.02);
+        const lampY = e.type === 'destroyer' ? 0.9 : 0.82;
+        sph(0.07, lamp, 0, lampY, e.type === 'destroyer' ? -0.16 : -0.36);
+        const raftY = e.type === 'destroyer' ? 0.64 : 0.3;
+        box(0.22, 0.1, 0.12, accent, -railX + 0.06, raftY, e.type === 'destroyer' ? -0.62 : -0.72);
+        add(new THREE.CapsuleGeometry(0.08, 0.18, 4, 8), steel, railX - 0.06, raftY, e.type === 'destroyer' ? -0.62 : -0.72, Math.PI / 2);
+        box(0.2, 0.14, 0.01, accent, 0, e.type === 'destroyer' ? 1.2 : 0.92, e.type === 'destroyer' ? -0.14 : -0.32);
         break;
       }
       case 'submarine':
-        cyl(0.025, 0.025, 0.12, 6, red, 0, 0.58, -0.05);
-        pulse.push(box(0.12, 0.02, 0.2, accent, 0, 0.37, -0.05));
-        sph(0.04, lamp, 0, 0.02, 0.72);
-        [-0.5, 0.5].forEach((z) => box(0.5, 0.03, 0.06, accent, 0, 0.02, z));
+        cyl(0.02, 0.02, 0.1, 6, red, 0, 0.52, 0.16);
+        pulse.push(box(0.1, 0.02, 0.26, accent, 0, 0.41, 0.08));
+        sph(0.04, lamp, 0, 0.05, 0.78);
+        box(0.44, 0.02, 0.06, accent, 0, 0.02, -1.1);
         break;
       case 'hovercraft':
-        add(new THREE.TorusGeometry(0.52, 0.035, 6, 18), accent, 0, 0.07, 0, Math.PI / 2);
-        pulse.push(add(new THREE.TorusGeometry(0.46, 0.012, 5, 18), accent, 0, 0.12, 0, Math.PI / 2));
-        box(0.3, 0.03, 0.05, trim, 0, 0.24, 0.58);
-        [-0.3, 0.3].forEach((x) => add(new THREE.TorusGeometry(0.14, 0.02, 5, 14), lamp, x, 0.4, -0.57));
+        pulse.push(box(0.94, 0.012, 1.66, accent, 0, 0.14, 0));
+        box(0.56, 0.03, 0.05, trim, 0, 0.18, 0.72);
+        [-0.28, 0.28].forEach((x) => add(new THREE.TorusGeometry(0.16, 0.02, 5, 14), lamp, x, 0.36, -0.79));
         break;
       case 'mech':
       case 'strider':
@@ -1555,7 +1606,7 @@ export class Renderer3D {
       metalness: e.kind === 'air' ? 0.45 : 0.32,
       roughness: e.kind === 'water' ? 0.5 : 0.62,
       emissive: new THREE.Color(e.color),
-      emissiveIntensity: 0.12,
+      emissiveIntensity: 0.2,
     });
     const darkMat = mat('#394037', { metalness: 0.45, roughness: 0.58 });
     const glassMat = mat('#bcd8e0', {
@@ -1661,76 +1712,97 @@ export class Renderer3D {
       g.add(fuselage, canopy, tail, fin, nose, propeller, spinner);
       g.userData = { propeller };
     } else if (e.type === 'ship') {
-      const hullMat = mat(e.color, { roughness: 0.62, metalness: 0.28 });
-      const deckMat = mat('#8a948f', { roughness: 0.85 });
+      // 022型穿浪双体导弹艇风格：中央深V穿浪艇体 + 两侧片体（双体船外观），
+      // 大倾角隐身上层建筑、多面体后倾桅杆、艇艏近防炮、艇尾倾斜导弹发射箱
+      const hullMat = mat('#a4aeb6', { roughness: 0.7, metalness: 0.12 });
+      const deckMat = mat('#6e7880', { roughness: 0.85 });
       const trimMat = mat('#e6d8a8', { roughness: 0.5, metalness: 0.35 });
       const darkTrim = mat('#39434a', { roughness: 0.6, metalness: 0.4 });
 
-      const hull = shadow(new THREE.Mesh(hullGeometry(1.6, 0.78, 0.3, 0.3), hullMat));
+      const hull = shadow(new THREE.Mesh(hullGeometry(2.2, 0.3, 0.32, 0.3), hullMat));
       g.add(hull);
 
-      const deckGeo = new THREE.ShapeGeometry(deckShape(1.6, 0.78));
-      deckGeo.rotateX(-Math.PI / 2);
-      const deck = shadow(new THREE.Mesh(deckGeo, deckMat));
-      deck.position.y = 0.3;
-      g.add(deck);
+      // 两侧片体：双体船通道结构
+      const sponsonGeo = hullGeometry(1.7, 0.24, 0.18, 0.27);
+      [-0.27, 0.27].forEach((x) => {
+        const sponson = shadow(new THREE.Mesh(sponsonGeo, hullMat));
+        sponson.position.x = x;
+        g.add(sponson);
+      });
 
-      const waterline = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.035, 1.35), darkTrim));
+      // 艇尾横跨甲板平台，连接片体并承载导弹发射箱
+      const sternDeck = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.05, 0.52), deckMat));
+      sternDeck.position.set(0, 0.3, -0.62);
+      g.add(sternDeck);
+
+      const waterline = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.035, 1.9), darkTrim));
       waterline.position.y = 0.06;
       g.add(waterline);
 
-      const superstructure = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.24, 0.56), hullMat));
-      superstructure.position.set(0, 0.43, -0.22);
-      const bridge = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.2, 0.28), hullMat));
-      bridge.position.set(0, 0.63, -0.12);
-      const bridgeRoof = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.03, 0.34), trimMat));
-      bridgeRoof.position.set(0, 0.75, -0.12);
-      g.add(superstructure, bridge, bridgeRoof);
+      // 低矮隐身上层建筑：前段驾驶舱 + 后段设备舱
+      const bridge = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.16, 0.42), hullMat));
+      bridge.position.set(0, 0.38, 0.08);
+      const house = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.14, 0.38), hullMat));
+      house.position.set(0, 0.37, -0.36);
+      const roofTrim = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.025, 0.44), trimMat));
+      roofTrim.position.set(0, 0.465, -0.14);
+      g.add(bridge, house, roofTrim);
 
-      const windows: THREE.Mesh[] = [];
-      for (let i = 0; i < 3; i++) {
-        const win = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.07, 0.012), glassMat);
-        win.position.set(-0.1 + i * 0.1, 0.65, 0.025);
-        windows.push(win);
-        g.add(win);
-      }
-      [-0.23, 0.23].forEach((x) => {
-        const strip = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.05, 0.4), glassMat);
-        strip.position.set(x, 0.45, -0.22);
-        g.add(strip);
+      // 隐身锯齿状倾斜风挡
+      const windshield = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.09, 0.02), glassMat));
+      windshield.rotation.x = -0.35;
+      windshield.position.set(0, 0.43, 0.31);
+      g.add(windshield);
+      [-0.16, 0.16].forEach((x) => {
+        const sideWin = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.05, 0.14), glassMat);
+        sideWin.position.set(x, 0.4, 0.16);
+        g.add(sideWin);
       });
 
-      const funnel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 0.26, 10), darkTrim));
-      funnel.position.set(0, 0.47, -0.5);
-      const funnelCap = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.04, 10), trimMat));
-      funnelCap.position.set(0, 0.61, -0.5);
-      g.add(funnel, funnelCap);
+      // 迎风多面体后倾桅杆 + 顶部旋转搜索雷达
+      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.05, 0.42, 4), trimMat));
+      mast.rotation.y = Math.PI / 4;
+      mast.rotation.x = -0.14;
+      mast.position.set(0, 0.62, -0.36);
+      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.015, 6, 14), mat('#dce6e8', { metalness: 0.5 }));
+      radar.position.set(0, 0.86, -0.38);
+      radar.rotation.x = 0.5;
+      g.add(mast, radar);
 
-      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.022, 0.46, 6), trimMat));
-      mast.position.set(0, 1.0, -0.14);
-      const yard = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.018, 0.018), trimMat));
-      yard.position.set(0, 1.16, -0.14);
-      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.016, 6, 14), mat('#dce6e8', { metalness: 0.5 }));
-      radar.position.set(0, 1.26, -0.14);
-      radar.rotation.x = 0.55;
-      g.add(mast, yard, radar);
+      // 艇艏6管近防炮：圆形基座 + 短粗炮箱 + 集束炮管
+      const ciwsBase = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.05, 10), deckMat));
+      ciwsBase.position.set(0, 0.33, 0.78);
+      const ciwsHousing = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.11, 0.18), darkTrim));
+      ciwsHousing.position.set(0, 0.41, 0.76);
+      const ciwsBarrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.048, 0.16, 8), darkTrim));
+      ciwsBarrel.rotation.x = Math.PI / 2;
+      ciwsBarrel.position.set(0, 0.43, 0.93);
+      const ciwsMuzzle = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.03, 8), trimMat));
+      ciwsMuzzle.rotation.x = Math.PI / 2;
+      ciwsMuzzle.position.set(0, 0.43, 1.02);
+      g.add(ciwsBase, ciwsHousing, ciwsBarrel, ciwsMuzzle);
 
-      const turretBase = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.08, 10), hullMat));
-      turretBase.position.set(0, 0.37, 0.42);
-      const turret = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8, 0, Math.PI * 2, 0, Math.PI / 2), hullMat));
-      turret.position.set(0, 0.41, 0.42);
-      const barrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.032, 0.42, 8), darkTrim));
-      barrel.rotation.x = Math.PI / 2;
-      barrel.position.set(0, 0.45, 0.65);
-      g.add(turretBase, turret, barrel);
-
+      // 艇尾两侧倾斜导弹发射箱：左右各一组4联装，朝艇尾外倾上扬
       [-0.28, 0.28].forEach((x) => {
-        const rail = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.1, 0.5), darkTrim));
-        rail.position.set(x, 0.35, 0.1);
-        g.add(rail);
+        const launcher = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 0.44), hullMat));
+        launcher.position.set(x, 0.37, -0.6);
+        launcher.rotation.x = 0.26;
+        launcher.rotation.y = x > 0 ? -0.14 : 0.14;
+        const lid = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.02, 0.46), deckMat));
+        lid.position.set(x, 0.44, -0.6);
+        lid.rotation.x = 0.26;
+        lid.rotation.y = x > 0 ? -0.14 : 0.14;
+        g.add(launcher, lid);
       });
 
-      g.userData = { radar, barrel };
+      // 喷水推进排气口：艇尾两侧低矮排气格栅
+      [-0.2, 0.2].forEach((x) => {
+        const exhaust = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.05, 0.12), darkTrim));
+        exhaust.position.set(x, 0.33, -0.82);
+        g.add(exhaust);
+      });
+
+      g.userData = { radar, barrel: ciwsBarrel };
     } else if (e.type === 'mech') {
       const legs: THREE.Mesh[] = [];
       [-0.28, 0.28].forEach((x) => {
@@ -1762,51 +1834,75 @@ export class Renderer3D {
       g.add(core, ring, lens);
       g.userData = { rotors };
     } else if (e.type === 'hovercraft') {
-      const hullMat = mat(e.color, { roughness: 0.58, metalness: 0.3 });
-      const skirtMat = mat('#3a4649', { roughness: 0.9 });
+      // LCAC气垫登陆艇风格：矩形铝合金货舱甲板 + 四周橡胶围裙，
+      // 尾部两台大型导管推进风扇、高耸排气立柱、右舷驾驶室、艏部登陆跳板
+      const hullMat = mat('#a8b2b8', { roughness: 0.7, metalness: 0.1 });
+      const skirtMat = mat('#2e383b', { roughness: 0.95 });
       const trimMat = mat('#d8c88e', { roughness: 0.5, metalness: 0.3 });
+      const deckMat = mat('#5b666c', { roughness: 0.85 });
 
-      const hull = shadow(new THREE.Mesh(hullGeometry(1.4, 0.8, 0.22, 0.3), hullMat));
-      hull.position.y = 0.06;
-      g.add(hull);
+      // 主甲板：平坦矩形货舱平台
+      const deck = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.12, 1.5), hullMat));
+      deck.position.y = 0.16;
+      g.add(deck);
 
-      const skirt = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.56, 0.14, 14), skirtMat));
-      skirt.scale.z = 1.5;
-      skirt.position.y = 0.02;
-      const skirtBand = shadow(new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.035, 6, 18), trimMat));
-      skirtBand.rotation.x = Math.PI / 2;
-      skirtBand.scale.y = 1.5;
-      skirtBand.position.y = 0.08;
-      g.add(skirt, skirtBand);
+      // 货舱底板 + 运载货物（暗示登陆运载职能）
+      const cargoFloor = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.02, 1.0), deckMat));
+      cargoFloor.position.set(0, 0.23, -0.05);
+      const cargo = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.14, 0.28), mat('#6e7880', { roughness: 0.8 })));
+      cargo.position.set(0, 0.31, 0.1);
+      g.add(cargoFloor, cargo);
 
-      const cockpit = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 8), glassMat));
-      cockpit.scale.set(0.85, 0.62, 1.2);
-      cockpit.position.set(0, 0.42, 0.22);
-      const canopyFrame = shadow(new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.014, 5, 12), trimMat));
-      canopyFrame.rotation.y = Math.PI / 2;
-      canopyFrame.scale.set(1, 0.7, 1);
-      canopyFrame.position.set(0, 0.42, 0.22);
-      g.add(cockpit, canopyFrame);
-
-      const rotors: THREE.Mesh[] = [];
-      [-0.3, 0.3].forEach((x) => {
-        const housing = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.1, 12), hullMat));
-        housing.rotation.x = Math.PI / 2;
-        housing.position.set(x, 0.4, -0.5);
-        const ring = shadow(new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.016, 5, 14), trimMat));
-        ring.position.set(x, 0.4, -0.56);
-        const fan = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.02, 0.05), mat('#e0eaf0'));
-        fan.position.set(x, 0.4, -0.56);
-        rotors.push(fan);
-        g.add(housing, ring, fan);
+      // 橡胶围裙：四周袋状裙边，略微外扩
+      [-0.42, 0.42].forEach((x) => {
+        const bag = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 1.64), skirtMat));
+        bag.position.set(x, 0.05, 0);
+        g.add(bag);
+      });
+      [-0.77, 0.77].forEach((z) => {
+        const bag = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.94, 0.16, 0.1), skirtMat));
+        bag.position.set(0, 0.05, z);
+        g.add(bag);
       });
 
-      const turret = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 0.1, 10), hullMat));
-      turret.position.set(0, 0.38, 0.52);
-      const barrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.034, 0.4, 8), darkMat));
-      barrel.rotation.x = Math.PI / 2;
-      barrel.position.set(0, 0.42, 0.72);
-      g.add(turret, barrel);
+      // 艏部登陆跳板
+      const ramp = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.04, 0.26), hullMat));
+      ramp.rotation.x = -0.55;
+      ramp.position.set(0, 0.15, 0.8);
+      g.add(ramp);
+
+      // 右舷驾驶室 + 左舷设备围护
+      const cockpit = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.2, 0.5), hullMat));
+      cockpit.position.set(0.3, 0.32, 0.38);
+      const windshield = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.1, 0.02), glassMat));
+      windshield.rotation.x = -0.2;
+      windshield.position.set(0.3, 0.35, 0.64);
+      const portConsole = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 0.3), hullMat));
+      portConsole.position.set(-0.3, 0.29, 0.42);
+      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.016, 0.24, 6), trimMat));
+      mast.position.set(0.3, 0.54, 0.3);
+      g.add(cockpit, windshield, portConsole, mast);
+
+      // 尾部两台大型导管推进风扇吊舱
+      const rotors: THREE.Mesh[] = [];
+      [-0.28, 0.28].forEach((x) => {
+        const housing = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.34, 0.34), hullMat));
+        housing.position.set(x, 0.33, -0.6);
+        const duct = shadow(new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.024, 6, 16), trimMat));
+        duct.position.set(x, 0.36, -0.79);
+        const fan = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.02, 0.06), mat('#dce6e8', { metalness: 0.4 }));
+        fan.position.set(x, 0.36, -0.76);
+        rotors.push(fan);
+        g.add(housing, duct, fan);
+      });
+
+      // 高耸排气立柱，向后倾斜排出废气
+      [-0.13, 0.13].forEach((x) => {
+        const stack = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.048, 0.34, 8), mat('#39434a', { roughness: 0.7, metalness: 0.35 })));
+        stack.rotation.x = -0.15;
+        stack.position.set(x, 0.42, -0.56);
+        g.add(stack);
+      });
 
       g.userData = { rotors };
     } else if (e.type === 'bomber') {
@@ -1844,40 +1940,144 @@ export class Renderer3D {
       g.add(body, cockpit, tailBoom, tailFin, mastRotor, mainRotor, tailRotor);
       g.userData = { rotors };
     } else if (e.type === 'destroyer') {
-      const hull = shadow(new THREE.Mesh(hullGeometry(1.9, 0.82, 0.34, 0.34), bodyMat));
-      const deckMat = mat('#8a948f');
-      const deckGeo = new THREE.ShapeGeometry(deckShape(1.9, 0.82)); deckGeo.rotateX(-Math.PI / 2);
-      const deck = shadow(new THREE.Mesh(deckGeo, deckMat)); deck.position.y = 0.34;
-      const superstructure = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.3, 0.62), bodyMat)); superstructure.position.set(0, 0.5, -0.28);
-      const bridge = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.22, 0.3), bodyMat)); bridge.position.set(0, 0.74, -0.18);
-      const funnel = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.24, 0.2), darkMat)); funnel.position.set(0, 0.55, -0.62);
+      // 阿利·伯克级驱逐舰风格：高舰首贯通式主甲板延伸至舰尾飞行甲板，
+      // 舰首主炮 + 前后垂发方阵、高大前上层建筑与八角相控阵面板、后倾柱状主桅、
+      // 舯部两座方形烟囱、尾部机库与直升机甲板
+      const shipMat = mat('#a4aeb6', { roughness: 0.7, metalness: 0.12 });
+      const deckMat = mat('#6e7880', { roughness: 0.85 });
       const destroyerTrim = mat('#e6d8a8', { roughness: 0.5, metalness: 0.35 });
-      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.022, 0.5, 6), destroyerTrim)); mast.position.set(0, 1.08, -0.2);
-      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.016, 6, 14), mat('#dce6e8', { metalness: 0.5 })); radar.position.set(0, 1.34, -0.2); radar.rotation.x = 0.5;
-      const turret = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8, 0, Math.PI * 2, 0, Math.PI / 2), bodyMat)); turret.position.set(0, 0.42, 0.5);
-      const barrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.038, 0.5, 8), darkMat)); barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 0.46, 0.75);
-      const rearTurret = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 6, 0, Math.PI * 2, 0, Math.PI / 2), bodyMat)); rearTurret.position.set(0, 0.4, -0.75);
+      const panelMat = mat('#dce6e8', { roughness: 0.35, metalness: 0.45 });
+
+      const hull = shadow(new THREE.Mesh(hullGeometry(2.5, 0.78, 0.36, 0.36), shipMat));
+      const deckGeo = new THREE.ShapeGeometry(deckShape(2.5, 0.78)); deckGeo.rotateX(-Math.PI / 2);
+      const deck = shadow(new THREE.Mesh(deckGeo, deckMat)); deck.position.y = 0.36;
+      const waterline = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.035, 2.1), darkMat));
+      waterline.position.y = 0.06;
+      g.add(hull, deck, waterline);
+
+      // 舰首主炮：Mark 45 风格炮塔（多面体炮箱 + 前伸炮管）
+      const gunTurret = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.18, 6), shipMat));
+      gunTurret.rotation.y = Math.PI / 6;
+      gunTurret.position.set(0, 0.46, 0.9);
+      const gunBarrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.032, 0.46, 8), darkMat));
+      gunBarrel.rotation.x = Math.PI / 2;
+      gunBarrel.position.set(0, 0.5, 1.16);
+      g.add(gunTurret, gunBarrel);
+
+      // 前甲板垂发方阵：炮塔与舰桥之间的平坦发射舱
+      const vlsFore = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.06, 0.32), mat('#4a545c', { roughness: 0.8 })));
+      vlsFore.position.set(0, 0.39, 0.56);
+      [-0.07, 0.07].forEach((x) => {
+        const cell = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.015, 0.26), deckMat);
+        cell.position.set(x, 0.425, 0.56);
+        g.add(cell);
+      });
+      g.add(vlsFore);
+
+      // 高大前上层建筑：两层阶梯结构 + 四面八角相控阵雷达面板
+      const superstructure = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.28, 0.7), shipMat));
+      superstructure.position.set(0, 0.5, -0.05);
+      const bridge = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.2, 0.36), shipMat));
+      bridge.position.set(0, 0.74, 0.05);
+      g.add(superstructure, bridge);
+      const spyPanels: [number, number, number, 'x' | 'z'][] = [
+        [0.25, 0.62, -0.18, 'x'], [-0.25, 0.62, -0.18, 'x'],
+        [0.18, 0.62, 0.31, 'z'], [-0.18, 0.62, 0.31, 'z'],
+      ];
+      spyPanels.forEach(([x, y, z, axis]) => {
+        const panel = new THREE.Mesh(new THREE.BoxGeometry(axis === 'x' ? 0.02 : 0.16, 0.14, axis === 'x' ? 0.16 : 0.02), panelMat);
+        panel.position.set(x, y, z);
+        g.add(panel);
+      });
       for (let i = 0; i < 3; i++) {
-        const win = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.012), glassMat); win.position.set(-0.1 + i * 0.1, 0.76, -0.02);
+        const win = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.012), glassMat);
+        win.position.set(-0.1 + i * 0.1, 0.78, 0.24);
         g.add(win);
       }
-      g.add(hull, deck, superstructure, bridge, funnel, mast, radar, turret, barrel, rearTurret);
+
+      // 向后倾斜的柱状主桅 + 顶部旋转雷达
+      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.075, 0.55, 4), destroyerTrim));
+      mast.rotation.y = Math.PI / 4;
+      mast.rotation.x = -0.12;
+      mast.position.set(0, 1.08, -0.12);
+      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.016, 6, 14), panelMat);
+      radar.position.set(0, 1.37, -0.16);
+      radar.rotation.x = 0.5;
+      g.add(mast, radar);
+
+      // 舯部两座方形烟囱：黑色排气顶盖
+      [-0.22, 0.22].forEach((x) => {
+        const funnel = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.26, 0.24), shipMat));
+        funnel.position.set(x, 0.65, -0.45);
+        const funnelCap = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.04, 0.26), mat('#1e2428', { roughness: 0.9 })));
+        funnelCap.position.set(x, 0.79, -0.45);
+        g.add(funnel, funnelCap);
+      });
+
+      // 尾部机库 + 直升机飞行甲板（白色起降圆圈标识）+ 舰尾近防炮
+      const hangar = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.2, 0.36), shipMat));
+      hangar.position.set(0, 0.46, -0.8);
+      const helipad = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.03, 0.42), deckMat));
+      helipad.position.set(0, 0.375, -1.04);
+      const padMark = new THREE.Mesh(new THREE.CircleGeometry(0.13, 20), new THREE.MeshStandardMaterial({ color: '#e8e8e0', roughness: 0.9 }));
+      padMark.rotation.x = -Math.PI / 2;
+      padMark.position.set(0, 0.392, -1.04);
+      const ciws = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.1, 8), shipMat));
+      ciws.position.set(0, 0.44, -1.2);
+      const ciwsDome = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.1, 8), panelMat));
+      ciwsDome.position.set(0, 0.53, -1.2);
+      g.add(hangar, helipad, padMark, ciws, ciwsDome);
+
       g.userData = { radar };
     } else if (e.type === 'submarine') {
-      const hull = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.7, 6, 12), bodyMat)); hull.rotation.x = Math.PI / 2;
-      const tower = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.24, 0.28), bodyMat)); tower.position.set(0, 0.24, -0.05);
-      const periscope = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.24, 6), darkMat)); periscope.position.set(0, 0.46, -0.05);
-      [-0.5, 0.5].forEach((z) => {
-        const fin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.04, 0.16), bodyMat)); fin.position.set(0, 0, z);
-        g.add(fin);
+      // 现代攻击型核潜艇风格（093型）：拉长水滴线型艇体、前置流线型指挥台围壳 +
+      // 围壳舵、艇艉十字舵、单轴单桨（螺旋桨随航速旋转）
+      const subMat = mat('#4c5666', { roughness: 0.5, metalness: 0.45 });
+      const hull = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 1.05, 8, 16), subMat)); hull.rotation.x = Math.PI / 2;
+      const sternTaper = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.215, 0.48, 16), subMat));
+      sternTaper.rotation.x = -Math.PI / 2;
+      sternTaper.position.z = -0.985;
+      g.add(hull, sternTaper);
+
+      // 指挥台围壳：前置流线型，顶部圆角导流
+      const sail = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.2, 0.36), subMat)); sail.position.set(0, 0.27, 0.08);
+      const sailTop = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.21, 4, 10), subMat));
+      sailTop.rotation.x = Math.PI / 2; sailTop.position.set(0, 0.37, 0.08);
+      g.add(sail, sailTop);
+
+      // 围壳舵：围壳两侧的水平舵翼
+      [-0.14, 0.14].forEach((x) => {
+        const plane = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.025, 0.1), subMat)); plane.position.set(x, 0.3, 0.1);
+        g.add(plane);
       });
-      const tailFin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.26, 0.2), bodyMat)); tailFin.position.set(0, 0.12, -0.72);
-      const portholes: THREE.Mesh[] = [];
-      for (let i = 0; i < 3; i++) {
-        const port = new THREE.Mesh(new THREE.CircleGeometry(0.035, 8), glassMat); port.position.set(0.235, 0.02, -0.3 + i * 0.3); port.rotation.y = Math.PI / 2;
-        portholes.push(port);
-      }
-      g.add(hull, tower, periscope, tailFin, ...portholes);
+
+      // 围壳顶部潜望镜与通气管桅杆
+      const scope = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.14, 6), darkMat)); scope.position.set(0, 0.46, 0.16);
+      const snorkel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.1, 6), darkMat)); snorkel.position.set(0.03, 0.44, 0.0);
+      g.add(scope, snorkel);
+
+      // 艇艉十字舵：垂直舵上下叶 + 水平舵
+      const rudderTop = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.26, 0.18), subMat)); rudderTop.position.set(0, 0.17, -1.1);
+      const rudderLow = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.2, 0.16), subMat)); rudderLow.position.set(0, -0.14, -1.1);
+      const diveFin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.03, 0.16), subMat)); diveFin.position.set(0, 0, -1.1);
+      g.add(diveFin);
+      g.add(rudderTop, rudderLow);
+
+      // 单轴单桨：桨毂 + 三叶大侧斜螺旋桨（旋转动画）
+      const propeller = new THREE.Group();
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.06, 10), darkMat);
+      hub.rotation.x = Math.PI / 2;
+      propeller.add(hub);
+      [0, (Math.PI * 2) / 3, (Math.PI * 4) / 3].forEach((a) => {
+        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.19, 0.014), subMat);
+        blade.position.set(-Math.sin(a) * 0.1, Math.cos(a) * 0.1, 0);
+        blade.rotation.z = a;
+        propeller.add(blade);
+      });
+      propeller.position.z = -1.26;
+      g.add(propeller);
+
+      g.userData = { propeller };
     } else {
       const legs: THREE.Mesh[] = [];
       [[-0.34, -0.34], [0.34, -0.34], [-0.34, 0.34], [0.34, 0.34]].forEach(([x, z]) => {
@@ -1892,6 +2092,17 @@ export class Renderer3D {
       const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.5, 5), mat('#d8d2e8'))); mast.position.set(0, 1.55, -0.1);
       g.add(body, dome, core, mast);
       g.userData = { legs };
+    }
+    // 脚底阵营色环：远视角下勾勒单位轮廓，与地形颜色分离（潜艇在水下省略）
+    if (e.type !== 'submarine') {
+      const ringGeo = new THREE.TorusGeometry(0.3 + e.size * 0.014, 0.025, 6, 24);
+      const marker = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({
+        color: cfgAccent(e.color), transparent: true, opacity: 0.42,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      marker.rotation.x = Math.PI / 2;
+      marker.position.y = 0.04;
+      g.add(marker);
     }
     this.decorateEnemy(g, e);
     if (e.boss) { g.userData.crown = this.addBossCrown(g, e); g.scale.setScalar(1.18); }
@@ -2036,11 +2247,15 @@ export class Renderer3D {
       const baseY = e.type === 'submarine' ? -0.12
         : e.type === 'bomber' ? 1.6 : e.type === 'helicopter' ? 1.35
         : e.kind === 'air' ? 1.25 : e.type === 'ship' || e.type === 'destroyer' ? 0.08 : 0;
-      const bob = e.type === 'infantry' ? Math.sin(this.clock * 9 + e.id) * 0.035
-        : e.kind === 'air' ? Math.sin(this.clock * 3 + e.id) * 0.04
-          : e.kind === 'ground' ? Math.abs(Math.sin(this.clock * 8 + e.id)) * 0.018 : 0;
+      const bob = e.type === 'infantry' ? Math.abs(Math.sin(this.clock * 9 + e.id)) * 0.05
+        : e.kind === 'air' ? Math.sin(this.clock * 3 + e.id) * 0.045
+          : e.kind === 'ground' ? Math.abs(Math.sin(this.clock * 8 + e.id)) * 0.03
+            : Math.sin(this.clock * 1.6 + e.id) * 0.02;
       mesh.position.set(toX(e.x), baseY + bob, toZ(e.y));
       mesh.rotation.y = Math.PI / 2 - e.angle;
+      // 地面单位行走摇摆，水面单位缓慢摇晃，增强生命感
+      if (e.kind === 'ground') mesh.rotation.z = Math.sin(this.clock * 9 + e.id) * 0.035;
+      else if (e.kind === 'water') mesh.rotation.z = Math.sin(this.clock * 1.3 + e.id) * 0.022;
       if (e.kind === 'air' && mesh.userData.prevAngle !== undefined) {
         let diff = e.angle - mesh.userData.prevAngle;
         while (diff > Math.PI) diff -= Math.PI * 2;
@@ -2087,7 +2302,7 @@ export class Renderer3D {
       const bar = this.barMeshes.get(e)!;
       const barY = e.type === 'drone' ? 0.72 : e.type === 'helicopter' ? 0.65 : e.kind === 'air' ? 1.9
         : e.type === 'strider' ? 1.9 : e.type === 'mech' ? 1.4
-        : e.type === 'destroyer' ? 1.1 : e.type === 'ship' ? 0.82 : e.type === 'submarine' ? 0.55
+        : e.type === 'destroyer' ? 1.35 : e.type === 'ship' ? 0.92 : e.type === 'submarine' ? 0.55
         : e.type === 'hovercraft' ? 0.72 : e.type === 'tank' ? 1.05 : 0.95;
       bar.position.set(toX(e.x), barY + (e.boss ? 0.55 : 0), toZ(e.y));
       bar.quaternion.copy(this.camera.quaternion);
