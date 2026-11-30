@@ -131,6 +131,19 @@ export function difficultyScale(levelId: number) {
   return 1 + (levelId - 1) * 0.038;
 }
 
+// 难度分级：困难即基础数值，简单/标准按比例缩减兵力与生命，并补偿初始金币与基地生命
+export type Difficulty = 'easy' | 'standard' | 'hard';
+
+export const DIFFICULTY_TUNING: Record<Difficulty, { count: number; hp: number; lives: number; gold: number }> = {
+  easy: { count: 0.7, hp: 0.7, lives: 1.2, gold: 1.15 },
+  standard: { count: 0.85, hp: 0.85, lives: 1.1, gold: 1.05 },
+  hard: { count: 1, hp: 1, lives: 1, gold: 1 },
+};
+
+export function normalizeDifficulty(value: string | null): Difficulty {
+  return value === 'easy' || value === 'hard' ? value : 'standard';
+}
+
 export function tileToPixel(tx: number, ty: number): { x: number; y: number } {
   return { x: tx * TILE + TILE / 2, y: ty * TILE + TILE / 2 };
 }

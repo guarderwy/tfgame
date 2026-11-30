@@ -1,12 +1,13 @@
 import {
-  BASE_TILE, COLS, difficultyScale, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
-  TARGET_MODE_LABEL, TARGET_MODES, TILE, TOWER_CONFIG, TOWER_ORDER, TOWER_UNLOCK, UPGRADE_FACTOR, isTowerUnlocked,
+  BASE_TILE, COLS, difficultyScale, DIFFICULTY_TUNING, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
+  normalizeDifficulty, TARGET_MODE_LABEL, TARGET_MODES, TILE, TOWER_CONFIG, TOWER_ORDER, TOWER_UNLOCK, UPGRADE_FACTOR, isTowerUnlocked,
   WAVE_BREAK_BONUS, WAVE_BREAK_SECONDS, WAVE_CLEAR_BONUS_BASE,
   WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, starsFor, tileToPixel,
 } from './config';
 import { LEVELS } from './levels';
 import { Renderer3D } from './renderer3d';
 import type { GraphicsQuality } from './renderer3d';
+import type { Difficulty } from './config';
 import { AudioKit } from './audio';
 import type { Enemy, Effect, NavalMine, Particle, PathData, Projectile, SpawnTask, Tower } from './gameTypes';
 import type { EnemyType, Point, SpawnGroup, TargetMode, TowerType, WeatherKind } from './types';
@@ -112,6 +113,7 @@ export class Game {
   private dayCycle = false;
   private showFps = false;
   private quality: GraphicsQuality = 'standard';
+  private difficulty: Difficulty = 'standard';
   private fpsFrames = 0;
   private fpsElapsed = 0;
   private buildType: TowerType | null = null;
@@ -167,6 +169,7 @@ export class Game {
     this.setScreenMode(this.screenMode, false);
     this.showFps = this.restoreShowFps();
     this.quality = this.restoreQuality();
+    this.restoreDifficulty();
     this.view = new Renderer3D(canvas);
     this.view.setQuality(this.quality);
     this.highContrast = this.restoreHighContrast();
@@ -199,6 +202,7 @@ export class Game {
     this.syncContrastButton();
     this.syncWeatherControls();
     this.syncDisplaySettings();
+    this.syncDifficultySelect();
   }
 
   destroy = () => {
@@ -265,9 +269,10 @@ export class Game {
 
   private restoreHighContrast() {
     try {
-      return localStorage.getItem('tfgame:highContrast') === '1';
+      // 默认开启高对比度，用户手动关闭后持久化为 '0'
+      return localStorage.getItem('tfgame:highContrast') !== '0';
     } catch {
-      return false;
+      return true;
     }
   }
 
@@ -284,10 +289,11 @@ export class Game {
       const mode = localStorage.getItem('tfgame:weatherMode') ?? 'auto';
       const valid: string[] = ['auto', 'off', ...Object.keys(WEATHER_LABELS)];
       this.weatherMode = valid.includes(mode) ? mode as 'auto' | 'off' | WeatherKind : 'auto';
-      this.dayCycle = localStorage.getItem('tfgame:dayCycle') === '1';
+      // 默认开启昼夜循环，用户手动关闭后持久化为 '0'
+      this.dayCycle = localStorage.getItem('tfgame:dayCycle') !== '0';
     } catch {
       this.weatherMode = 'auto';
-      this.dayCycle = false;
+      this.dayCycle = true;
     }
   }
 
@@ -308,9 +314,10 @@ export class Game {
 
   private restoreShowFps() {
     try {
-      return localStorage.getItem('tfgame:showFps') === '1';
+      // 默认开启 FPS 显示，用户手动关闭后持久化为 '0'
+      return localStorage.getItem('tfgame:showFps') !== '0';
     } catch {
-      return false;
+      return true;
     }
   }
 
@@ -319,9 +326,20 @@ export class Game {
       const mode = localStorage.getItem('tfgame:graphicsQuality');
       if (mode === 'low' || mode === 'high' || mode === 'standard') return mode;
     } catch { /* 忽略隐私模式限制 */ }
-    // 首次进入（无存档）：触屏/移动设备默认低配，桌面保持标准；
-    // 用户在菜单里手动选择后会持久化，之后不再自动干预
-    return isTouchDevice() ? 'low' : 'standard';
+    // 首次进入（无存档）默认标准画质；用户在菜单里手动选择后会持久化
+    return 'standard';
+  }
+
+  private restoreDifficulty() {
+    try {
+      this.difficulty = normalizeDifficulty(localStorage.getItem('tfgame:difficulty'));
+    } catch {
+      this.difficulty = 'standard';
+    }
+  }
+
+  private syncDifficultySelect() {
+    ($('difficulty-select') as HTMLSelectElement).value = this.difficulty;
   }
 
   private persistDisplaySettings() {
@@ -718,6 +736,13 @@ export class Game {
       this.persistDisplaySettings();
       this.syncDisplaySettings();
     });
+    ($('difficulty-select') as HTMLSelectElement).addEventListener('change', (e) => {
+      const mode = normalizeDifficulty((e.target as HTMLSelectElement).value);
+      this.difficulty = mode;
+      try { localStorage.setItem('tfgame:difficulty', mode); } catch { /* 忽略隐私模式限制 */ }
+      const label = mode === 'easy' ? '简单' : mode === 'standard' ? '标准' : '困难';
+      this.flash(`难度已切换为「${label}」，敌人数量与生命立即生效`);
+    });
     ($('weather-select') as HTMLSelectElement).addEventListener('change', (e) => {
       const mode = (e.target as HTMLSelectElement).value as 'auto' | 'off' | WeatherKind;
       this.weatherMode = mode;
@@ -783,8 +808,10 @@ export class Game {
     this.pathTiles = new Set<string>();
     [...this.groundPaths, ...this.waterPaths].forEach((p) => p.tiles.forEach(([x, y]) => this.pathTiles.add(key(x, y))));
 
-    this.gold = lv.gold;
-    this.lives = lv.lives;
+    // 难度补偿：简单/标准难度提高初始金币与基地生命，困难保持原值
+    const bonus = DIFFICULTY_TUNING[this.difficulty];
+    this.gold = Math.round(lv.gold * bonus.gold);
+    this.lives = Math.round(lv.lives * bonus.lives);
     this.waveIndex = -1;
     this.status = 'ready';
     this.towers = [];
@@ -948,6 +975,13 @@ export class Game {
     }, delay);
   }
 
+  /** 按难度折算编组数量；非首领编组保底 2 个，保证每一波敌人不止一个 */
+  private effectiveCount(group: SpawnGroup): number {
+    const scale = DIFFICULTY_TUNING[this.difficulty].count;
+    if (group.boss) return group.count;
+    return Math.max(2, Math.round(group.count * scale));
+  }
+
   private startWave(manual: boolean) {
     if (this.status === 'wave' || this.status === 'won' || this.status === 'lost') return;
     if (manual && this.status === 'cleared') {
@@ -960,7 +994,8 @@ export class Game {
     if (!wave) return;
     const tasks: SpawnTask[] = [];
     wave.groups.forEach((group) => {
-      for (let i = 0; i < group.count; i++) tasks.push({ time: group.delay + i * group.interval, group });
+      const count = this.effectiveCount(group);
+      for (let i = 0; i < count; i++) tasks.push({ time: group.delay + i * group.interval, group });
     });
     tasks.sort((a, b) => a.time - b.time);
     this.schedule = tasks;
@@ -981,11 +1016,12 @@ export class Game {
       path = makeAirPath();
     }
     if (!path) return;
-    const hp = cfg.hp * group.hpScale * difficultyScale(this.level.id);
+    const hpMul = DIFFICULTY_TUNING[this.difficulty].hp;
+    const hp = cfg.hp * group.hpScale * difficultyScale(this.level.id) * hpMul;
     this.enemies.push({
       id: ++this.id, type: group.type, kind: cfg.kind, x: path.points[0].x, y: path.points[0].y,
       hp, maxHp: hp, armor: cfg.armor, speed: cfg.speed,
-      bounty: Math.round(cfg.bounty * (0.7 + 0.28 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) - 1)))),
+      bounty: Math.round(cfg.bounty * (0.7 + 0.28 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) * hpMul - 1)))),
       damage: cfg.damage, size: cfg.size * (group.boss ? 1.5 : 1),
       footprint: (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1),
       color: cfg.color, boss: !!group.boss,
@@ -1637,7 +1673,7 @@ export class Game {
     const wave = this.level.waves[this.waveIndex + 1];
     if (!wave) return null;
     const counts = new Map<EnemyType, number>();
-    for (const g of wave.groups) counts.set(g.type, (counts.get(g.type) ?? 0) + g.count);
+    for (const g of wave.groups) counts.set(g.type, (counts.get(g.type) ?? 0) + this.effectiveCount(g));
     return [...counts.entries()].map(([t, n]) => `${ENEMY_CONFIG[t].name}×${n}`).join(' ');
   }
 
@@ -1674,7 +1710,7 @@ export class Game {
     }
 
     const wave = this.level.waves[this.waveIndex];
-    const totalEnemies = wave ? wave.groups.reduce((sum, g) => sum + g.count, 0) : 0;
+    const totalEnemies = wave ? wave.groups.reduce((sum, g) => sum + this.effectiveCount(g), 0) : 0;
     let progress = 0;
     if (this.status === 'wave' && totalEnemies > 0) {
       const remaining = this.enemies.length + this.schedule.length;
