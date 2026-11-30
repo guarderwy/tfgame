@@ -8,26 +8,51 @@ interface MusicTrack {
   lead: (number | null)[];
   bassType: OscillatorType;
   leadType: OscillatorType;
+  /** 鼓点轨：每步 0=无 1=底鼓 2=军鼓 3=踩镲，赋予战斗节奏感 */
+  drums: number[];
 }
 
+// 战斗风格 BGM：小调为主，鼓点驱动，随关卡阶段由轻到重层层推进
 const TRACKS: MusicTrack[] = [
   {
-    name: '前线进行曲', root: 110, bpm: 100,
-    bass: [0, null, 0, null, 3, null, 5, null, 0, null, 0, null, 7, null, 5, null],
-    lead: [12, null, 15, 19, null, 15, 12, null, 10, null, 12, 15, null, 19, 15, null],
-    bassType: 'triangle', leadType: 'square',
+    // 第1阶段：行军节奏，军鼓+镲片铺垫战斗氛围
+    name: '钢铁进军', root: 110, bpm: 112,
+    bass: [0, null, 0, 0, null, null, 0, null, 3, null, 3, 3, null, null, 5, null],
+    lead: [12, null, 15, null, 17, null, 15, null, 12, null, 10, null, 12, null, null, null],
+    bassType: 'triangle', leadType: 'sawtooth',
+    drums: [1, 0, 2, 0, 3, 0, 2, 0, 1, 0, 2, 0, 3, 0, 2, 2],
   },
   {
-    name: '霓虹脉冲', root: 98, bpm: 128,
-    bass: [0, 0, null, 0, 7, null, 0, null, 0, 0, null, 3, 5, null, 3, null],
-    lead: [12, 16, 19, 16, 12, 16, 19, 23, 22, 19, 16, 19, 15, 12, 15, 19],
+    // 第2阶段：紧张十六分低音铺底，暗示突袭逼近
+    name: '突袭前夜', root: 98, bpm: 126,
+    bass: [0, 0, null, 0, 0, null, 0, null, 5, 5, null, 5, 3, null, 3, null],
+    lead: [12, null, 12, 15, 19, null, 15, null, 17, null, 15, null, 12, null, 10, null],
     bassType: 'sawtooth', leadType: 'square',
+    drums: [1, 3, 2, 3, 1, 3, 2, 3, 1, 3, 2, 3, 1, 3, 2, 2],
   },
   {
-    name: '深空回响', root: 82.4, bpm: 76,
-    bass: [0, null, null, null, 5, null, null, null, 3, null, null, null, 7, null, null, null],
-    lead: [12, null, 19, null, 15, null, 22, null, 12, null, 19, null, 17, null, 15, null],
+    // 第3阶段：深海猎杀氛围，稀疏鼓点营造压迫感
+    name: '深海猎杀', root: 82.4, bpm: 92,
+    bass: [0, null, null, 0, null, null, null, null, 8, null, null, 8, null, null, 7, null],
+    lead: [12, null, null, null, 15, null, 12, null, 10, null, null, null, 15, null, null, null],
     bassType: 'sine', leadType: 'triangle',
+    drums: [1, 0, 0, 3, 0, 0, 3, 0, 1, 0, 0, 3, 0, 0, 2, 0],
+  },
+  {
+    // 第4阶段：全面突击，高速低音+密集鼓组
+    name: '装甲冲锋', root: 87.3, bpm: 136,
+    bass: [0, 0, 0, null, 7, null, 0, null, 8, 8, 8, null, 7, null, 5, null],
+    lead: [12, 12, 15, 12, 17, 15, 12, 15, 20, 20, 19, 20, 17, 15, 12, null],
+    bassType: 'sawtooth', leadType: 'square',
+    drums: [1, 2, 3, 2, 1, 2, 3, 3, 1, 2, 3, 2, 1, 2, 3, 2],
+  },
+  {
+    // 第5阶段：决战时刻，急促旋律+强鼓点直至终局
+    name: '最后防线', root: 73.4, bpm: 144,
+    bass: [0, null, 0, 0, 5, null, 5, 5, 3, null, 3, 3, 7, null, 8, null],
+    lead: [12, 15, 19, 15, 22, 19, 15, 12, 24, 22, 19, 15, 19, 22, 24, null],
+    bassType: 'sawtooth', leadType: 'sawtooth',
+    drums: [1, 3, 2, 3, 1, 2, 3, 2, 1, 3, 2, 3, 2, 2, 1, 2],
   },
 ];
 
@@ -180,6 +205,64 @@ export class AudioKit {
     osc.stop(at + dur + 0.02);
   }
 
+  /** 音乐鼓组：底鼓 / 军鼓 / 踩镲，走 musicBus 统一受暂停与静音控制 */
+  private drumHit(kind: number, at: number) {
+    if (!this.ctx || !this.musicBus) return;
+    if (kind === 1) {
+      // 底鼓：正弦下扫，低频冲击
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(140, at);
+      osc.frequency.exponentialRampToValueAtTime(42, at + 0.11);
+      g.gain.setValueAtTime(0.4, at);
+      g.gain.exponentialRampToValueAtTime(0.001, at + 0.15);
+      osc.connect(g).connect(this.musicBus);
+      osc.start(at);
+      osc.stop(at + 0.17);
+    } else if (kind === 2) {
+      // 军鼓：噪声瞬态 + 短促鼓身音
+      const len = Math.floor(this.ctx.sampleRate * 0.09);
+      const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.16, at);
+      g.gain.exponentialRampToValueAtTime(0.001, at + 0.09);
+      src.connect(g).connect(this.musicBus);
+      src.start(at);
+      src.stop(at + 0.1);
+      const body = this.ctx.createOscillator();
+      const bg = this.ctx.createGain();
+      body.type = 'triangle';
+      body.frequency.setValueAtTime(190, at);
+      bg.gain.setValueAtTime(0.1, at);
+      bg.gain.exponentialRampToValueAtTime(0.001, at + 0.06);
+      body.connect(bg).connect(this.musicBus);
+      body.start(at);
+      body.stop(at + 0.07);
+    } else if (kind === 3) {
+      // 踩镲：极短高通噪声，提供行进颗粒感
+      const len = Math.floor(this.ctx.sampleRate * 0.03);
+      const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 6800;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.06, at);
+      g.gain.exponentialRampToValueAtTime(0.001, at + 0.03);
+      src.connect(hp).connect(g).connect(this.musicBus);
+      src.start(at);
+      src.stop(at + 0.04);
+    }
+  }
+
   private scheduleMusic() {
     const ctx = this.ctx;
     if (!ctx || this.currentTrack < 0 || this.musicMuted || this.musicPaused) return;
@@ -190,8 +273,10 @@ export class AudioKit {
       const step = this.musicStep % 16;
       const bass = track.bass[step];
       const lead = track.lead[step];
+      const drum = track.drums[step];
       if (bass !== null) this.musicNote(track.root * Math.pow(2, bass / 12), stepDur * 1.8, track.bassType, 0.28, this.nextNoteTime);
       if (lead !== null) this.musicNote(track.root * 2 * Math.pow(2, lead / 12), stepDur * 0.9, track.leadType, 0.14, this.nextNoteTime);
+      if (drum) this.drumHit(drum, this.nextNoteTime);
       this.musicStep++;
       this.nextNoteTime += stepDur;
     }
@@ -241,9 +326,9 @@ export class AudioKit {
     this.musicTimer = null;
   }
 
-  // 曲目随关卡阶段切换：前期进行曲、中期电子脉冲、后期太空回响
+  // 曲目随关卡阶段切换：五段战斗配乐由轻到重（行军→突袭→潜猎→冲锋→决战）
   playMusicForLevel(levelId: number) {
-    this.playMusic(levelId <= 7 ? 0 : levelId <= 16 ? 1 : 2);
+    this.playMusic(levelId <= 6 ? 0 : levelId <= 12 ? 1 : levelId <= 18 ? 2 : levelId <= 24 ? 3 : 4);
   }
 
   dispose() {
