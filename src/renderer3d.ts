@@ -156,6 +156,98 @@ function normalTexture(repeat: [number, number], strength: number): THREE.Canvas
   return tex;
 }
 
+// 兵种 PBR 表面贴图：程序化生成法线/粗糙度/金属度三张贴图。
+// 以「装甲板格 + 表面颗粒」构造高度场，梯度得到面板倒角法线；
+// 面板边缘做磨损处理（更粗糙、更金属），强化材质真实感与光影层次。
+const surfaceMapCache = new Map<string, { normal: THREE.CanvasTexture; roughness: THREE.CanvasTexture; metalness: THREE.CanvasTexture }>();
+
+function surfaceMaps(opts: {
+  key: string;
+  panels: number;
+  grain: number;
+  roughnessBase: number;
+  roughnessEdge: number;
+  metalnessBase: number;
+  metalnessEdge: number;
+  repeat?: number;
+}) {
+  const cached = surfaceMapCache.get(opts.key);
+  if (cached) return cached;
+
+  const size = 256;
+  const height = new Float32Array(size * size);
+  const sstep = (a: number, b: number, x: number) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const panel = (x: number, y: number) => {
+    if (opts.panels <= 0) return 0;
+    const cell = size / opts.panels;
+    const cx = ((x % cell) + cell) % cell;
+    const cy = ((y % cell) + cell) % cell;
+    const d = Math.min(Math.min(cx, cell - cx), Math.min(cy, cell - cy));
+    return sstep(0, cell * 0.22, d);
+  };
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const g = seeded(x * 0.71 + y * 1.31) * 0.55 + seeded(x * 2.17 + y * 0.93) * 0.45;
+      height[y * size + x] = panel(x, y) + (g - 0.5) * 2 * opts.grain;
+    }
+  }
+
+  const make = () => {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const ctx = c.getContext('2d')!;
+    return { c, ctx, img: ctx.createImageData(size, size) };
+  };
+  const nc = make(), rc = make(), mc = make();
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      const hL = height[y * size + ((x - 1 + size) % size)];
+      const hR = height[y * size + ((x + 1) % size)];
+      const hD = height[((y - 1 + size) % size) * size + x];
+      const hU = height[((y + 1) % size) * size + x];
+      const nx = (hL - hR) * 1.7;
+      const ny = (hD - hU) * 1.7;
+      const len = Math.hypot(nx, ny, 1) || 1;
+      nc.img.data[i] = (nx / len * 0.5 + 0.5) * 255;
+      nc.img.data[i + 1] = (ny / len * 0.5 + 0.5) * 255;
+      nc.img.data[i + 2] = (1 / len * 0.5 + 0.5) * 255;
+      nc.img.data[i + 3] = 255;
+
+      const p = panel(x, y);
+      const edge = 1 - p;
+      const rg = seeded(x * 3.17 + y * 5.29);
+      const rv = Math.min(1, Math.max(0, opts.roughnessBase + edge * opts.roughnessEdge + (rg - 0.5) * 0.14));
+      rc.img.data[i] = rc.img.data[i + 1] = rc.img.data[i + 2] = rv * 255;
+      rc.img.data[i + 3] = 255;
+
+      const mg = seeded(x * 6.71 + y * 2.33);
+      const mv = Math.min(1, Math.max(0, opts.metalnessBase + edge * opts.metalnessEdge + (mg - 0.5) * 0.08));
+      mc.img.data[i] = mc.img.data[i + 1] = mc.img.data[i + 2] = mv * 255;
+      mc.img.data[i + 3] = 255;
+    }
+  }
+  nc.ctx.putImageData(nc.img, 0, 0);
+  rc.ctx.putImageData(rc.img, 0, 0);
+  mc.ctx.putImageData(mc.img, 0, 0);
+
+  const normal = new THREE.CanvasTexture(nc.c);
+  const roughness = new THREE.CanvasTexture(rc.c);
+  const metalness = new THREE.CanvasTexture(mc.c);
+  for (const t of [normal, roughness, metalness]) {
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.setScalar(opts.repeat ?? 2);
+    t.anisotropy = 4;
+  }
+  const result = { normal, roughness, metalness };
+  surfaceMapCache.set(opts.key, result);
+  return result;
+}
+
 function terrainTexture(base: string, opts: {
   repeat: [number, number];
   blotches: string[];
@@ -1602,87 +1694,110 @@ export class Renderer3D {
 
   private createEnemy(e: Enemy): THREE.Group {
     const g = new THREE.Group();
-    const bodyMat = mat(e.color, {
-      metalness: e.kind === 'air' ? 0.45 : 0.32,
-      roughness: e.kind === 'water' ? 0.5 : 0.62,
-      emissive: new THREE.Color(e.color),
-      emissiveIntensity: 0.2,
-    });
     const darkMat = mat('#394037', { metalness: 0.45, roughness: 0.58 });
     const glassMat = mat('#bcd8e0', {
       metalness: 0.25, roughness: 0.2,
       emissive: new THREE.Color('#6fa0b0'), emissiveIntensity: 0.08,
     });
     if (e.type === 'infantry') {
-      const legGeo = new THREE.BoxGeometry(0.1, 0.32, 0.1);
+      const cloth = surfaceMaps({ key: 'cloth', panels: 0, grain: 0.5, roughnessBase: 0.82, roughnessEdge: 0, metalnessBase: 0.04, metalnessEdge: 0 });
+      const clothMat = mat(e.color, {
+        normalMap: cloth.normal, roughnessMap: cloth.roughness, metalnessMap: cloth.metalness,
+        roughness: 0.92, metalness: 0.05, emissive: new THREE.Color(e.color), emissiveIntensity: 0.12,
+      });
+      const gearMat = mat('#4a4a3a', {
+        normalMap: cloth.normal, roughnessMap: cloth.roughness, metalnessMap: cloth.metalness,
+        roughness: 0.72, metalness: 0.18,
+      });
+      const skinMat = mat('#d8bd97', { roughness: 0.7, metalness: 0.0 });
       const legs: THREE.Mesh[] = [];
       [-0.08, 0.08].forEach((x) => {
-        const leg = shadow(new THREE.Mesh(legGeo, mat('#4a4a3a')));
-        leg.position.set(x, 0.16, 0);
+        const leg = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.055, 0.22, 4, 8), gearMat));
+        leg.position.set(x, 0.24, 0);
         legs.push(leg);
         g.add(leg);
       });
-      const torso = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 0.42, 8), bodyMat)); torso.position.y = 0.5;
-      const vest = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.26, 0.12), mat('#6b6a4d'))); vest.position.set(0, 0.52, 0.11);
-      const pack = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.3, 0.14), mat('#5f5b42'))); pack.position.set(0, 0.52, -0.16);
-      const head = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 8), mat('#d8bd97'))); head.position.y = 0.8;
-      const helmet = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8, 0, Math.PI * 2, 0, Math.PI / 2), bodyMat)); helmet.position.y = 0.83;
-      const brim = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.03, 10), bodyMat)); brim.position.y = 0.8;
+      const torso = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.3, 6, 12), clothMat)); torso.position.y = 0.54;
+      const vest = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.26, 0.14), gearMat)); vest.position.set(0, 0.55, 0.11);
+      const pack = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.3, 0.16), mat('#5f5b42', { roughness: 0.85 }))); pack.position.set(0, 0.55, -0.18);
+      const head = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.12, 16, 12), skinMat)); head.position.y = 0.84;
+      const helmet = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.145, 18, 12, 0, Math.PI * 2, 0, Math.PI / 2), clothMat)); helmet.position.y = 0.86;
+      const brim = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.168, 0.168, 0.03, 16), clothMat)); brim.position.y = 0.83;
       [-0.19, 0.19].forEach((x) => {
-        const arm = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.3, 0.08), bodyMat));
-        arm.position.set(x, 0.5, 0.03);
+        const arm = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.24, 4, 8), clothMat));
+        arm.position.set(x, 0.52, 0.03);
         arm.rotation.x = -0.5;
         g.add(arm);
       });
-      const rifle = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.5), darkMat)); rifle.position.set(0.16, 0.5, 0.28);
-      g.add(legs[0], legs[1], torso, vest, pack, head, helmet, brim, rifle);
+      const rifle = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.024, 0.4, 4, 8), mat('#2c2c24', { metalness: 0.45, roughness: 0.5 })));
+      rifle.rotation.z = Math.PI / 2;
+      rifle.position.set(0.2, 0.52, 0.32);
+      const muzzle = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.1, 6), mat('#222222')));
+      muzzle.rotation.x = Math.PI / 2;
+      muzzle.position.set(0.2, 0.52, 0.55);
+      g.add(torso, vest, pack, head, helmet, brim, rifle, muzzle);
       g.userData = { legs };
     } else if (e.type === 'truck') {
-      const chassis = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.26, 1.0), bodyMat)); chassis.position.y = 0.38;
-      const cabin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.34, 0.42), bodyMat)); cabin.position.set(0, 0.64, 0.26);
+      const vehicle = surfaceMaps({ key: 'vehicle', panels: 3, grain: 0.24, roughnessBase: 0.56, roughnessEdge: 0.26, metalnessBase: 0.4, metalnessEdge: 0.28 });
+      const skinMat = mat(e.color, {
+        normalMap: vehicle.normal, roughnessMap: vehicle.roughness, metalnessMap: vehicle.metalness,
+        roughness: 0.62, metalness: 0.4, emissive: new THREE.Color(e.color), emissiveIntensity: 0.14,
+      });
+      const chassis = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.26, 1.0), skinMat)); chassis.position.y = 0.38;
+      const cabin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.34, 0.42), skinMat)); cabin.position.set(0, 0.64, 0.26);
       const glass = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.16, 0.03), glassMat); glass.position.set(0, 0.68, 0.48);
-      const bed = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.16, 0.44), mat('#6c6249'))); bed.position.set(0, 0.59, -0.28);
+      const bed = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.16, 0.44), mat('#6c6249', {
+        normalMap: vehicle.normal, roughnessMap: vehicle.roughness, metalnessMap: vehicle.metalness, roughness: 0.8, metalness: 0.2,
+      }))); bed.position.set(0, 0.59, -0.28);
+      const cargo = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.2, 0.3), mat('#8a7d5c', {
+        normalMap: vehicle.normal, roughnessMap: vehicle.roughness, roughness: 0.9, metalness: 0.05,
+      }))); cargo.position.set(0, 0.74, -0.28);
       const bumper = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.1, 0.08), darkMat)); bumper.position.set(0, 0.3, 0.55);
       [-0.24, 0.24].forEach((x) => {
-        const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), mat('#ffe6a8', { emissive: new THREE.Color('#ffcc66'), emissiveIntensity: 0.8 }));
+        const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 8), mat('#ffe6a8', { emissive: new THREE.Color('#ffcc66'), emissiveIntensity: 0.8 }));
         lamp.position.set(x, 0.42, 0.53);
         g.add(lamp);
       });
       const wheels: THREE.Mesh[] = [];
-      const wheelGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.1, 10);
+      const wheelGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.1, 14);
       [[-0.35, -0.32], [0.35, -0.32], [-0.35, 0.32], [0.35, 0.32]].forEach(([x, z]) => {
-        const wheel = shadow(new THREE.Mesh(wheelGeo, mat('#242822')));
+        const wheel = shadow(new THREE.Mesh(wheelGeo, mat('#242822', { roughness: 0.75, metalness: 0.15 })));
         wheel.rotation.z = Math.PI / 2;
         wheel.position.set(x, 0.18, z);
         wheel.userData.baseQuat = wheel.quaternion.clone();
         wheels.push(wheel);
         g.add(wheel);
       });
-      g.add(chassis, cabin, glass, bed, bumper);
+      g.add(chassis, cabin, glass, bed, cargo, bumper);
       g.userData = { wheels };
     } else if (e.type === 'tank') {
-      const hull = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.36, 1.16), bodyMat)); hull.position.y = 0.4;
-      const glacis = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.14, 0.4), bodyMat)); glacis.position.set(0, 0.5, 0.62); glacis.rotation.x = -0.5;
+      const armor = surfaceMaps({ key: 'armor', panels: 4, grain: 0.2, roughnessBase: 0.52, roughnessEdge: 0.3, metalnessBase: 0.5, metalnessEdge: 0.34 });
+      const armorMat = mat(e.color, {
+        normalMap: armor.normal, roughnessMap: armor.roughness, metalnessMap: armor.metalness,
+        roughness: 0.6, metalness: 0.5, emissive: new THREE.Color(e.color), emissiveIntensity: 0.14,
+      });
+      const hull = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.36, 1.16), armorMat)); hull.position.y = 0.4;
+      const glacis = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.14, 0.4), armorMat)); glacis.position.set(0, 0.5, 0.62); glacis.rotation.x = -0.5;
       const trackGeo = new THREE.BoxGeometry(0.22, 0.3, 1.3);
       [-0.52, 0.52].forEach((x) => {
-        const track = shadow(new THREE.Mesh(trackGeo, mat('#33382d')));
+        const track = shadow(new THREE.Mesh(trackGeo, mat('#2a2d26', { roughness: 0.9, metalness: 0.05 })));
         track.position.set(x, 0.23, 0);
         g.add(track);
       });
-      const turret = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.38, 0.26, 10), bodyMat)); turret.position.y = 0.72;
-      const hatch = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.15, 0.08, 8), darkMat)); hatch.position.set(0.12, 0.88, -0.06);
-      const barrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 0.78, 8), darkMat));
+      const turret = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.38, 0.26, 16), armorMat)); turret.position.y = 0.72;
+      const hatch = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.15, 0.08, 12), darkMat)); hatch.position.set(0.12, 0.88, -0.06);
+      const barrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 0.78, 14), mat('#33382d', { metalness: 0.55, roughness: 0.45 })));
       barrel.rotation.x = Math.PI / 2;
       barrel.position.set(0, 0.74, 0.48);
-      const brake = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.12, 8), mat('#4b5042')));
+      const brake = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.12, 14), mat('#4b5042', { metalness: 0.6, roughness: 0.4 })));
       brake.rotation.x = Math.PI / 2;
       brake.position.set(0, 0.74, 0.88);
-      const antenna = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.4, 5), mat('#c8c4a8'))); antenna.position.set(-0.26, 1.0, -0.14);
+      const antenna = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.4, 6), mat('#c8c4a8'))); antenna.position.set(-0.26, 1.0, -0.14);
       const wheels: THREE.Mesh[] = [];
-      const roadGeo = new THREE.CylinderGeometry(0.12, 0.12, 0.08, 8);
+      const roadGeo = new THREE.CylinderGeometry(0.12, 0.12, 0.08, 12);
       [-0.45, -0.15, 0.15, 0.45].forEach((z) => {
         [-0.52, 0.52].forEach((x) => {
-          const wheel = shadow(new THREE.Mesh(roadGeo, mat('#4b5042')));
+          const wheel = shadow(new THREE.Mesh(roadGeo, mat('#4b5042', { metalness: 0.4, roughness: 0.55 })));
           wheel.rotation.z = Math.PI / 2;
           wheel.position.set(x, 0.19, z);
           wheel.userData.baseQuat = wheel.quaternion.clone();
@@ -1693,29 +1808,45 @@ export class Renderer3D {
       g.add(hull, glacis, turret, hatch, barrel, brake, antenna);
       g.userData = { wheels };
     } else if (e.type === 'plane') {
-      const fuselage = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 1.15), bodyMat));
-      const wingGeo = new THREE.BoxGeometry(0.7, 0.05, 0.28);
+      const air = surfaceMaps({ key: 'airframe', panels: 2, grain: 0.16, roughnessBase: 0.4, roughnessEdge: 0.24, metalnessBase: 0.55, metalnessEdge: 0.28 });
+      const skinMat = mat(e.color, {
+        normalMap: air.normal, roughnessMap: air.roughness, metalnessMap: air.metalness,
+        roughness: 0.42, metalness: 0.55, emissive: new THREE.Color(e.color), emissiveIntensity: 0.16,
+      });
+      const fuselage = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.1, 0.95, 6, 12), skinMat));
+      fuselage.rotation.x = Math.PI / 2;
+      const wingGeo = new THREE.BoxGeometry(0.7, 0.05, 0.3);
       [-0.36, 0.36].forEach((x) => {
-        const wing = shadow(new THREE.Mesh(wingGeo, bodyMat));
+        const wing = shadow(new THREE.Mesh(wingGeo, skinMat));
         wing.position.set(x, 0.02, 0);
         wing.rotation.z = x > 0 ? -0.08 : 0.08;
         g.add(wing);
-        const tip = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.2), mat(cfgAccent(e.color)))); tip.position.set(x * 1.9, 0.04, 0);
+        const tip = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.2), mat(cfgAccent(e.color), {
+          normalMap: air.normal, roughness: 0.5, metalness: 0.45,
+        }))); tip.position.set(x * 1.9, 0.04, 0);
         g.add(tip);
       });
-      const canopy = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 8), glassMat)); canopy.scale.set(0.8, 0.55, 1.4); canopy.position.set(0, 0.13, 0.2);
-      const tail = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.05, 0.18), bodyMat)); tail.position.z = -0.5;
-      const fin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.3, 0.24), bodyMat)); fin.position.set(0, 0.15, -0.5);
-      const nose = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.34, 8), mat('#d8e3e8'))); nose.rotation.x = Math.PI / 2; nose.position.z = 0.72;
+      const canopy = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.12, 16, 12), glassMat)); canopy.scale.set(0.8, 0.55, 1.4); canopy.position.set(0, 0.13, 0.2);
+      const tail = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.05, 0.18), skinMat)); tail.position.z = -0.5;
+      const fin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.3, 0.24), skinMat)); fin.position.set(0, 0.15, -0.5);
+      const nose = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.34, 12), mat('#d8e3e8'))); nose.rotation.x = Math.PI / 2; nose.position.z = 0.72;
       const propeller = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.05, 0.05), darkMat); propeller.position.z = 0.92;
-      const spinner = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.16, 8), mat('#e8e0c8'))); spinner.rotation.x = Math.PI / 2; spinner.position.z = 0.96;
+      const spinner = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.16, 12), mat('#e8e0c8'))); spinner.rotation.x = Math.PI / 2; spinner.position.z = 0.96;
       g.add(fuselage, canopy, tail, fin, nose, propeller, spinner);
       g.userData = { propeller };
     } else if (e.type === 'ship') {
       // 022型穿浪双体导弹艇风格：中央深V穿浪艇体 + 两侧片体（双体船外观），
       // 大倾角隐身上层建筑、多面体后倾桅杆、艇艏近防炮、艇尾倾斜导弹发射箱
-      const hullMat = mat('#a4aeb6', { roughness: 0.7, metalness: 0.12 });
-      const deckMat = mat('#6e7880', { roughness: 0.85 });
+      const hullMaps = surfaceMaps({ key: 'hull', panels: 5, grain: 0.22, roughnessBase: 0.55, roughnessEdge: 0.28, metalnessBase: 0.28, metalnessEdge: 0.3 });
+      const deckMaps = surfaceMaps({ key: 'deck', panels: 6, grain: 0.3, roughnessBase: 0.8, roughnessEdge: 0.15, metalnessBase: 0.12, metalnessEdge: 0.12 });
+      const hullMat = mat('#a4aeb6', {
+        normalMap: hullMaps.normal, roughnessMap: hullMaps.roughness, metalnessMap: hullMaps.metalness,
+        roughness: 0.62, metalness: 0.28,
+      });
+      const deckMat = mat('#6e7880', {
+        normalMap: deckMaps.normal, roughnessMap: deckMaps.roughness, metalnessMap: deckMaps.metalness,
+        roughness: 0.85, metalness: 0.12,
+      });
       const trimMat = mat('#e6d8a8', { roughness: 0.5, metalness: 0.35 });
       const darkTrim = mat('#39434a', { roughness: 0.6, metalness: 0.4 });
 
@@ -1760,11 +1891,11 @@ export class Renderer3D {
       });
 
       // 迎风多面体后倾桅杆 + 顶部旋转搜索雷达
-      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.05, 0.42, 4), trimMat));
+      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.05, 0.42, 8), trimMat));
       mast.rotation.y = Math.PI / 4;
       mast.rotation.x = -0.14;
       mast.position.set(0, 0.62, -0.36);
-      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.015, 6, 14), mat('#dce6e8', { metalness: 0.5 }));
+      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.015, 8, 22), mat('#dce6e8', { metalness: 0.5 }));
       radar.position.set(0, 0.86, -0.38);
       radar.rotation.x = 0.5;
       g.add(mast, radar);
@@ -1805,41 +1936,64 @@ export class Renderer3D {
       g.userData = { radar, barrel: ciwsBarrel };
     } else if (e.type === 'mech') {
       const legs: THREE.Mesh[] = [];
+      const armor = surfaceMaps({ key: 'armor', panels: 4, grain: 0.2, roughnessBase: 0.52, roughnessEdge: 0.3, metalnessBase: 0.5, metalnessEdge: 0.34 });
+      const mechMat = mat(e.color, {
+        normalMap: armor.normal, roughnessMap: armor.roughness, metalnessMap: armor.metalness,
+        roughness: 0.58, metalness: 0.52, emissive: new THREE.Color(e.color), emissiveIntensity: 0.16,
+      });
+      const jointMat = mat('#394037', {
+        normalMap: armor.normal, roughnessMap: armor.roughness, metalnessMap: armor.metalness,
+        roughness: 0.6, metalness: 0.5,
+      });
       [-0.28, 0.28].forEach((x) => {
-        const leg = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.55, 8), darkMat)); leg.position.set(x, 0.3, 0);
-        const foot = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.1, 0.38), darkMat)); foot.position.set(x, 0.05, 0.1);
+        const leg = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.55, 12), jointMat)); leg.position.set(x, 0.3, 0);
+        const foot = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.1, 0.38), jointMat)); foot.position.set(x, 0.05, 0.1);
         legs.push(leg);
         g.add(leg, foot);
       });
-      const torso = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.5, 0.4), bodyMat)); torso.position.y = 0.78;
-      const cockpit = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), glassMat)); cockpit.scale.set(1, 0.7, 0.8); cockpit.position.set(0, 1.0, 0.16);
+      const torso = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.5, 0.4), mechMat)); torso.position.y = 0.78;
+      const cockpit = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 12), glassMat)); cockpit.scale.set(1, 0.7, 0.8); cockpit.position.set(0, 1.0, 0.16);
       [-0.42, 0.42].forEach((x) => {
-        const shoulder = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.24, 0.34), bodyMat)); shoulder.position.set(x, 0.88, 0);
-        const cannon = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.5, 8), darkMat)); cannon.rotation.x = Math.PI / 2; cannon.position.set(x, 0.78, 0.32);
+        const shoulder = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.24, 0.34), mechMat)); shoulder.position.set(x, 0.88, 0);
+        const cannon = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.5, 12), jointMat)); cannon.rotation.x = Math.PI / 2; cannon.position.set(x, 0.78, 0.32);
         g.add(shoulder, cannon);
       });
       g.add(torso, cockpit);
       g.userData = { legs };
     } else if (e.type === 'drone') {
-      const core = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), bodyMat));
-      const ring = shadow(new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.025, 6, 14), mat(cfgAccent(e.color)))); ring.rotation.x = Math.PI / 2;
-      const lens = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), mat('#2a3a48', { emissive: new THREE.Color('#66d0ff'), emissiveIntensity: 0.8 })); lens.position.z = 0.16;
+      const air = surfaceMaps({ key: 'airframe', panels: 2, grain: 0.16, roughnessBase: 0.4, roughnessEdge: 0.24, metalnessBase: 0.55, metalnessEdge: 0.28 });
+      const shellMat = mat(e.color, {
+        normalMap: air.normal, roughnessMap: air.roughness, metalnessMap: air.metalness,
+        roughness: 0.42, metalness: 0.55, emissive: new THREE.Color(e.color), emissiveIntensity: 0.32,
+      });
+      const core = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.16, 18, 12), shellMat));
+      const ring = shadow(new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.025, 8, 20), mat(cfgAccent(e.color), { roughness: 0.4, metalness: 0.6 }))); ring.rotation.x = Math.PI / 2;
+      const lens = new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 8), mat('#2a3a48', { emissive: new THREE.Color('#66d0ff'), emissiveIntensity: 0.8 })); lens.position.z = 0.16;
       const rotors: THREE.Mesh[] = [];
       [[-0.32, -0.32], [0.32, -0.32], [-0.32, 0.32], [0.32, 0.32]].forEach(([x, z]) => {
-        const arm = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.04, 0.42), darkMat)); arm.position.set(x * 0.5, 0, z * 0.5); arm.rotation.y = x * z > 0 ? Math.PI / 4 : -Math.PI / 4;
-        const rotor = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.02, 0.04), mat('#d8e4ec')); rotor.position.set(x, 0.04, z);
+        const arm = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.24, 8), darkMat)); arm.position.set(x * 0.5, 0, z * 0.5); arm.rotation.z = Math.PI / 2; arm.rotation.y = x * z > 0 ? Math.PI / 4 : -Math.PI / 4;
+        const hub = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.03, 8), darkMat)); hub.position.set(x, 0.04, z);
+        const rotor = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.02, 0.04), mat('#d8e4ec', { roughness: 0.4, metalness: 0.3 })); rotor.position.set(x, 0.04, z);
         rotors.push(rotor);
-        g.add(arm, rotor);
+        g.add(arm, hub, rotor);
       });
       g.add(core, ring, lens);
       g.userData = { rotors };
     } else if (e.type === 'hovercraft') {
       // LCAC气垫登陆艇风格：矩形铝合金货舱甲板 + 四周橡胶围裙，
       // 尾部两台大型导管推进风扇、高耸排气立柱、右舷驾驶室、艏部登陆跳板
-      const hullMat = mat('#a8b2b8', { roughness: 0.7, metalness: 0.1 });
-      const skirtMat = mat('#2e383b', { roughness: 0.95 });
+      const hullMaps = surfaceMaps({ key: 'hull', panels: 5, grain: 0.22, roughnessBase: 0.55, roughnessEdge: 0.28, metalnessBase: 0.28, metalnessEdge: 0.3 });
+      const deckMaps = surfaceMaps({ key: 'deck', panels: 6, grain: 0.3, roughnessBase: 0.8, roughnessEdge: 0.15, metalnessBase: 0.12, metalnessEdge: 0.12 });
+      const hullMat = mat('#a8b2b8', {
+        normalMap: hullMaps.normal, roughnessMap: hullMaps.roughness, metalnessMap: hullMaps.metalness,
+        roughness: 0.62, metalness: 0.26,
+      });
+      const skirtMat = mat('#2e383b', { normalMap: hullMaps.normal, roughness: 0.95, metalness: 0.05 });
       const trimMat = mat('#d8c88e', { roughness: 0.5, metalness: 0.3 });
-      const deckMat = mat('#5b666c', { roughness: 0.85 });
+      const deckMat = mat('#5b666c', {
+        normalMap: deckMaps.normal, roughnessMap: deckMaps.roughness, metalnessMap: deckMaps.metalness,
+        roughness: 0.85, metalness: 0.12,
+      });
 
       // 主甲板：平坦矩形货舱平台
       const deck = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.12, 1.5), hullMat));
@@ -1906,33 +2060,45 @@ export class Renderer3D {
 
       g.userData = { rotors };
     } else if (e.type === 'bomber') {
-      const fuselage = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.13, 1.1, 10), bodyMat)); fuselage.rotation.x = Math.PI / 2;
-      const nose = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.36, 10), mat('#c8c4b4'))); nose.rotation.x = Math.PI / 2; nose.position.z = 0.68;
-      const tail = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.4, 8), bodyMat)); tail.rotation.x = -Math.PI / 2; tail.position.z = -0.7;
-      [-0.55, 0.55].forEach((x) => {
-        const wing = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.06, 0.34), bodyMat)); wing.position.set(x, 0, 0.05); wing.rotation.z = x > 0 ? -0.08 : 0.08;
-        const engine = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.11, 0.36, 8), darkMat)); engine.rotation.x = Math.PI / 2; engine.position.set(x * 1.05, -0.02, 0.05);
-        g.add(wing, engine);
+      const air = surfaceMaps({ key: 'airframe', panels: 2, grain: 0.16, roughnessBase: 0.4, roughnessEdge: 0.24, metalnessBase: 0.55, metalnessEdge: 0.28 });
+      const bomberMat = mat(e.color, {
+        normalMap: air.normal, roughnessMap: air.roughness, metalnessMap: air.metalness,
+        roughness: 0.45, metalness: 0.52, emissive: new THREE.Color(e.color), emissiveIntensity: 0.16,
       });
-      const tailWing = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.04, 0.22), bodyMat)); tailWing.position.z = -0.65;
-      const fin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.26, 0.3), bodyMat)); fin.position.set(0, 0.14, -0.66);
+      const fuselage = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.13, 1.1, 14), bomberMat)); fuselage.rotation.x = Math.PI / 2;
+      const nose = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.36, 14), mat('#c8c4b4'))); nose.rotation.x = Math.PI / 2; nose.position.z = 0.68;
+      const tail = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.4, 12), bomberMat)); tail.rotation.x = -Math.PI / 2; tail.position.z = -0.7;
+      [-0.55, 0.55].forEach((x) => {
+        const wing = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.06, 0.34), bomberMat)); wing.position.set(x, 0, 0.05); wing.rotation.z = x > 0 ? -0.08 : 0.08;
+        const engine = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.11, 0.36, 12), darkMat)); engine.rotation.x = Math.PI / 2; engine.position.set(x * 1.05, -0.02, 0.05);
+        const intake = shadow(new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.012, 8, 18), mat('#8f9a8c', { metalness: 0.6, roughness: 0.35 }))); intake.position.set(x * 1.05, -0.02, 0.23);
+        g.add(wing, engine, intake);
+      });
+      const tailWing = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.04, 0.22), bomberMat)); tailWing.position.z = -0.65;
+      const fin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.26, 0.3), bomberMat)); fin.position.set(0, 0.14, -0.66);
       const bombBay = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.06, 0.4), darkMat); bombBay.position.set(0, -0.16, 0);
-      const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 6), glassMat); canopy.scale.set(0.8, 0.6, 1.3); canopy.position.set(0, 0.13, 0.42);
+      const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.1, 14, 10), glassMat); canopy.scale.set(0.8, 0.6, 1.3); canopy.position.set(0, 0.13, 0.42);
       g.add(fuselage, nose, tail, tailWing, fin, bombBay, canopy);
     } else if (e.type === 'helicopter') {
-      const body = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 8), bodyMat)); body.scale.set(0.85, 0.85, 1.35);
-      const cockpit = new THREE.Mesh(new THREE.SphereGeometry(0.17, 10, 8), glassMat); cockpit.scale.set(0.85, 0.7, 1); cockpit.position.set(0, 0.02, 0.22);
-      const tailBoom = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.7, 8), bodyMat)); tailBoom.rotation.x = Math.PI / 2; tailBoom.position.z = -0.45;
-      const tailFin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.2, 0.16), bodyMat)); tailFin.position.set(0, 0.1, -0.76);
-      const mastRotor = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.16, 6), darkMat); mastRotor.position.y = 0.28;
+      const air = surfaceMaps({ key: 'airframe', panels: 2, grain: 0.16, roughnessBase: 0.4, roughnessEdge: 0.24, metalnessBase: 0.55, metalnessEdge: 0.28 });
+      const heloMat = mat(e.color, {
+        normalMap: air.normal, roughnessMap: air.roughness, metalnessMap: air.metalness,
+        roughness: 0.46, metalness: 0.5, emissive: new THREE.Color(e.color), emissiveIntensity: 0.16,
+      });
+      const body = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.22, 20, 14), heloMat)); body.scale.set(0.85, 0.85, 1.35);
+      const cockpit = new THREE.Mesh(new THREE.SphereGeometry(0.17, 16, 12), glassMat); cockpit.scale.set(0.85, 0.7, 1); cockpit.position.set(0, 0.02, 0.22);
+      const tailBoom = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.7, 12), heloMat)); tailBoom.rotation.x = Math.PI / 2; tailBoom.position.z = -0.45;
+      const tailFin = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.2, 0.16), heloMat)); tailFin.position.set(0, 0.1, -0.76);
+      const mastRotor = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.16, 8), darkMat); mastRotor.position.y = 0.28;
       const rotors: THREE.Mesh[] = [];
-      const mainRotor = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.02, 0.06), mat('#d8e4ec')); mainRotor.position.y = 0.36;
-      const tailRotor = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.26, 0.02), mat('#d8e4ec')); tailRotor.position.set(0.06, 0.1, -0.76);
+      const mainRotor = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.02, 0.06), mat('#d8e4ec', { roughness: 0.4, metalness: 0.3 })); mainRotor.position.y = 0.36;
+      const tailRotor = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.26, 0.02), mat('#d8e4ec', { roughness: 0.4, metalness: 0.3 })); tailRotor.position.set(0.06, 0.1, -0.76);
       rotors.push(mainRotor, tailRotor);
       [-0.26, 0.26].forEach((x) => {
-        const pod = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 0.3), darkMat)); pod.position.set(x, -0.06, 0);
+        const pod = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.06, 0.2, 4, 10), darkMat)); pod.rotation.x = Math.PI / 2; pod.position.set(x, -0.06, 0);
+        g.add(pod);
       });
-      const skidMat = mat('#4a5055');
+      const skidMat = mat('#4a5055', { roughness: 0.6, metalness: 0.35 });
       [-0.16, 0.16].forEach((x) => {
         const skid = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.8, 6), skidMat)); skid.rotation.x = Math.PI / 2; skid.position.set(x, -0.28, 0);
         g.add(skid);
@@ -1943,8 +2109,16 @@ export class Renderer3D {
       // 阿利·伯克级驱逐舰风格：高舰首贯通式主甲板延伸至舰尾飞行甲板，
       // 舰首主炮 + 前后垂发方阵、高大前上层建筑与八角相控阵面板、后倾柱状主桅、
       // 舯部两座方形烟囱、尾部机库与直升机甲板
-      const shipMat = mat('#a4aeb6', { roughness: 0.7, metalness: 0.12 });
-      const deckMat = mat('#6e7880', { roughness: 0.85 });
+      const hullMaps = surfaceMaps({ key: 'hull', panels: 5, grain: 0.22, roughnessBase: 0.55, roughnessEdge: 0.28, metalnessBase: 0.28, metalnessEdge: 0.3 });
+      const deckMaps = surfaceMaps({ key: 'deck', panels: 6, grain: 0.3, roughnessBase: 0.8, roughnessEdge: 0.15, metalnessBase: 0.12, metalnessEdge: 0.12 });
+      const shipMat = mat('#a4aeb6', {
+        normalMap: hullMaps.normal, roughnessMap: hullMaps.roughness, metalnessMap: hullMaps.metalness,
+        roughness: 0.62, metalness: 0.28,
+      });
+      const deckMat = mat('#6e7880', {
+        normalMap: deckMaps.normal, roughnessMap: deckMaps.roughness, metalnessMap: deckMaps.metalness,
+        roughness: 0.85, metalness: 0.12,
+      });
       const destroyerTrim = mat('#e6d8a8', { roughness: 0.5, metalness: 0.35 });
       const panelMat = mat('#dce6e8', { roughness: 0.35, metalness: 0.45 });
 
@@ -1956,7 +2130,7 @@ export class Renderer3D {
       g.add(hull, deck, waterline);
 
       // 舰首主炮：Mark 45 风格炮塔（多面体炮箱 + 前伸炮管）
-      const gunTurret = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.18, 6), shipMat));
+      const gunTurret = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.18, 10), shipMat));
       gunTurret.rotation.y = Math.PI / 6;
       gunTurret.position.set(0, 0.46, 0.9);
       const gunBarrel = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.032, 0.46, 8), darkMat));
@@ -1996,11 +2170,11 @@ export class Renderer3D {
       }
 
       // 向后倾斜的柱状主桅 + 顶部旋转雷达
-      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.075, 0.55, 4), destroyerTrim));
+      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.075, 0.55, 8), destroyerTrim));
       mast.rotation.y = Math.PI / 4;
       mast.rotation.x = -0.12;
       mast.position.set(0, 1.08, -0.12);
-      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.016, 6, 14), panelMat);
+      const radar = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.016, 8, 22), panelMat);
       radar.position.set(0, 1.37, -0.16);
       radar.rotation.x = 0.5;
       g.add(mast, radar);
@@ -2032,9 +2206,13 @@ export class Renderer3D {
     } else if (e.type === 'submarine') {
       // 现代攻击型核潜艇风格（093型）：拉长水滴线型艇体、前置流线型指挥台围壳 +
       // 围壳舵、艇艉十字舵、单轴单桨（螺旋桨随航速旋转）
-      const subMat = mat('#4c5666', { roughness: 0.5, metalness: 0.45 });
-      const hull = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 1.05, 8, 16), subMat)); hull.rotation.x = Math.PI / 2;
-      const sternTaper = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.215, 0.48, 16), subMat));
+      const hullMaps = surfaceMaps({ key: 'hull', panels: 5, grain: 0.22, roughnessBase: 0.55, roughnessEdge: 0.28, metalnessBase: 0.28, metalnessEdge: 0.3 });
+      const subMat = mat('#4c5666', {
+        normalMap: hullMaps.normal, roughnessMap: hullMaps.roughness, metalnessMap: hullMaps.metalness,
+        roughness: 0.5, metalness: 0.45,
+      });
+      const hull = shadow(new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 1.05, 10, 24), subMat)); hull.rotation.x = Math.PI / 2;
+      const sternTaper = shadow(new THREE.Mesh(new THREE.ConeGeometry(0.215, 0.48, 24), subMat));
       sternTaper.rotation.x = -Math.PI / 2;
       sternTaper.position.z = -0.985;
       g.add(hull, sternTaper);
@@ -2080,16 +2258,25 @@ export class Renderer3D {
       g.userData = { propeller };
     } else {
       const legs: THREE.Mesh[] = [];
+      const armor = surfaceMaps({ key: 'armor', panels: 4, grain: 0.2, roughnessBase: 0.52, roughnessEdge: 0.3, metalnessBase: 0.5, metalnessEdge: 0.34 });
+      const striderMat = mat(e.color, {
+        normalMap: armor.normal, roughnessMap: armor.roughness, metalnessMap: armor.metalness,
+        roughness: 0.55, metalness: 0.5, emissive: new THREE.Color(e.color), emissiveIntensity: 0.2,
+      });
+      const striderJoint = mat('#394037', {
+        normalMap: armor.normal, roughnessMap: armor.roughness, metalnessMap: armor.metalness,
+        roughness: 0.62, metalness: 0.48,
+      });
       [[-0.34, -0.34], [0.34, -0.34], [-0.34, 0.34], [0.34, 0.34]].forEach(([x, z]) => {
-        const leg = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 0.75, 6), darkMat)); leg.position.set(x, 0.38, z); leg.rotation.z = x > 0 ? 0.18 : -0.18;
+        const leg = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 0.75, 12), striderJoint)); leg.position.set(x, 0.38, z); leg.rotation.z = x > 0 ? 0.18 : -0.18;
         legs.push(leg);
         g.add(leg);
       });
-      const body = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.46, 0.7), bodyMat)); body.position.y = 0.95;
-      const dome = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.24, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), glassMat)); dome.position.y = 1.18;
-      const core = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8), mat('#d9c2ff', { emissive: new THREE.Color(e.color), emissiveIntensity: 1 }));
+      const body = shadow(new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.46, 0.7), striderMat)); body.position.y = 0.95;
+      const dome = shadow(new THREE.Mesh(new THREE.SphereGeometry(0.24, 20, 14, 0, Math.PI * 2, 0, Math.PI / 2), glassMat)); dome.position.y = 1.18;
+      const core = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), mat('#d9c2ff', { emissive: new THREE.Color(e.color), emissiveIntensity: 1 }));
       core.position.set(0, 0.98, 0.36);
-      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.5, 5), mat('#d8d2e8'))); mast.position.set(0, 1.55, -0.1);
+      const mast = shadow(new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.5, 6), mat('#d8d2e8'))); mast.position.set(0, 1.55, -0.1);
       g.add(body, dome, core, mast);
       g.userData = { legs };
     }
