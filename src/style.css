@@ -373,6 +373,21 @@ html[data-screen="wide"] canvas { aspect-ratio: 16 / 9; }
   margin-left: 4px; padding: 2px 8px; border: 1px solid var(--line-2); border-radius: 999px;
   background: rgba(8, 14, 12, .72); color: var(--text-dim); font-size: 10px; letter-spacing: .08em;
 }
+.fps-counter {
+  position: absolute;
+  top: 8px; left: 30px;
+  z-index: 3;
+  padding: 5px 10px;
+  background: rgba(8, 14, 11, 0.78);
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+  color: var(--accent-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .05em;
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
 
 .banner {
   position: absolute;

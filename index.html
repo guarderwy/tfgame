@@ -45,6 +45,14 @@
               <button id="btn-speed" class="menu-item" type="button">速度 1x</button>
               <button id="btn-pause" class="menu-item" type="button">暂停</button>
               <div class="menu-sep"></div>
+              <label class="menu-label" for="quality-select">游戏模式</label>
+              <select id="quality-select" class="menu-select" aria-label="游戏模式">
+                <option value="standard">标准</option>
+                <option value="high">高配</option>
+                <option value="low">低配</option>
+              </select>
+              <button id="btn-fps" class="menu-item" type="button" aria-pressed="false">FPS 显示 关</button>
+              <div class="menu-sep"></div>
               <button id="btn-music" class="menu-item" type="button">音乐 开</button>
               <button id="btn-audio" class="menu-item" type="button">音效 开</button>
               <div class="menu-sep"></div>
@@ -110,6 +118,7 @@
         <section class="stage">
           <div class="canvas-wrap">
             <canvas id="game" width="960" height="600"></canvas>
+            <div id="fps-counter" class="fps-counter hidden">-- FPS</div>
             <div id="fx-layer" class="fx-layer"></div>
             <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
             <div id="stage-hud" class="stage-hud" data-state="ready"><span class="hud-dot"></span><span id="hud-status">待命</span><span id="weather-badge" class="weather-badge">晴朗</span></div>

@@ -6,6 +6,7 @@ import {
 } from './config';
 import { LEVELS } from './levels';
 import { Renderer3D } from './renderer3d';
+import type { GraphicsQuality } from './renderer3d';
 import { AudioKit } from './audio';
 import type { Enemy, Effect, NavalMine, Particle, PathData, Projectile, SpawnTask, Tower } from './gameTypes';
 import type { EnemyType, Point, SpawnGroup, TargetMode, TowerType, WeatherKind } from './types';
@@ -105,6 +106,10 @@ export class Game {
   private highContrast = false;
   private weatherMode: 'auto' | 'off' | WeatherKind = 'auto';
   private dayCycle = false;
+  private showFps = false;
+  private quality: GraphicsQuality = 'standard';
+  private fpsFrames = 0;
+  private fpsElapsed = 0;
   private buildType: TowerType | null = null;
   private selected: Tower | null = null;
   private targetDefaults: Partial<Record<TowerType, TargetMode>> = {};
@@ -152,7 +157,10 @@ export class Game {
     this.restoreWeatherSettings();
     this.screenMode = this.restoreScreenMode();
     this.setScreenMode(this.screenMode, false);
+    this.showFps = this.restoreShowFps();
+    this.quality = this.restoreQuality();
     this.view = new Renderer3D(canvas);
+    this.view.setQuality(this.quality);
     this.highContrast = this.restoreHighContrast();
     this.view.setHighContrast(this.highContrast);
     this.view.setWeatherMode(this.weatherMode);
@@ -177,6 +185,7 @@ export class Game {
     this.syncAudioButtons();
     this.syncContrastButton();
     this.syncWeatherControls();
+    this.syncDisplaySettings();
   }
 
   destroy = () => {
@@ -282,6 +291,39 @@ export class Game {
     btn.textContent = `昼夜循环 ${this.dayCycle ? '开' : '关'}`;
     btn.classList.toggle('active', this.dayCycle);
     btn.setAttribute('aria-pressed', String(this.dayCycle));
+  }
+
+  private restoreShowFps() {
+    try {
+      return localStorage.getItem('tfgame:showFps') === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private restoreQuality(): GraphicsQuality {
+    try {
+      const mode = localStorage.getItem('tfgame:graphicsQuality');
+      return mode === 'low' || mode === 'high' ? mode : 'standard';
+    } catch {
+      return 'standard';
+    }
+  }
+
+  private persistDisplaySettings() {
+    try {
+      localStorage.setItem('tfgame:showFps', this.showFps ? '1' : '0');
+      localStorage.setItem('tfgame:graphicsQuality', this.quality);
+    } catch { /* 忽略隐私模式限制 */ }
+  }
+
+  private syncDisplaySettings() {
+    const btn = $('btn-fps') as HTMLButtonElement;
+    btn.textContent = `FPS 显示 ${this.showFps ? '开' : '关'}`;
+    btn.classList.toggle('active', this.showFps);
+    btn.setAttribute('aria-pressed', String(this.showFps));
+    ($('quality-select') as HTMLSelectElement).value = this.quality;
+    this.el('fps-counter').classList.toggle('hidden', !this.showFps);
   }
 
   private togglePause() {
@@ -636,6 +678,20 @@ export class Game {
       this.view.setHighContrast(this.highContrast);
       this.syncContrastButton();
       try { localStorage.setItem('tfgame:highContrast', this.highContrast ? '1' : '0'); } catch { /* 忽略隐私模式限制 */ }
+    });
+    $('btn-fps').addEventListener('click', () => {
+      this.showFps = !this.showFps;
+      this.fpsFrames = 0;
+      this.fpsElapsed = 0;
+      this.persistDisplaySettings();
+      this.syncDisplaySettings();
+    });
+    ($('quality-select') as HTMLSelectElement).addEventListener('change', (e) => {
+      const mode = (e.target as HTMLSelectElement).value;
+      this.quality = mode === 'low' || mode === 'high' ? mode : 'standard';
+      this.view.setQuality(this.quality);
+      this.persistDisplaySettings();
+      this.syncDisplaySettings();
     });
     ($('weather-select') as HTMLSelectElement).addEventListener('change', (e) => {
       const mode = (e.target as HTMLSelectElement).value as 'auto' | 'off' | WeatherKind;
@@ -1416,13 +1472,23 @@ export class Game {
   }
 
   private loop = (now: number) => {
-    const dt = Math.min(0.05, (now - this.lastTime) / 1000);
+    const rawDt = (now - this.lastTime) / 1000;
+    const dt = Math.min(0.05, rawDt);
     this.lastTime = now;
     this.update(dt);
     this.render();
     const weather = this.view.getWeatherState();
     this.audio.setWeather(weather.kind, weather.weight, weather.wind);
     this.syncUI();
+    if (this.showFps && rawDt > 0 && rawDt < 1) {
+      this.fpsFrames++;
+      this.fpsElapsed += rawDt;
+      if (this.fpsElapsed >= 0.5) {
+        this.el('fps-counter').textContent = `${Math.round(this.fpsFrames / this.fpsElapsed)} FPS`;
+        this.fpsFrames = 0;
+        this.fpsElapsed = 0;
+      }
+    }
     this.rafId = requestAnimationFrame(this.loop);
   };
 

@@ -8,6 +8,38 @@ import { WeatherSystem } from './weather';
 import type { DecoKind, EnemyType, LevelTheme, Point, TowerPattern, TowerType, WeatherKind } from './types';
 import type { Effect, Enemy, NavalMine, Particle, PathData, Projectile, Tower } from './gameTypes';
 
+export type GraphicsQuality = 'standard' | 'high' | 'low';
+
+const QUALITY_PRESETS: Record<GraphicsQuality, {
+  maxPixelRatio: number;
+  samples: number;
+  shadowMapSize: number;
+  shadowRadius: number;
+  shadows: boolean;
+  bloom: boolean;
+  bloomStrength: number;
+  bloomRadius: number;
+  bloomThreshold: number;
+  environmentIntensity: number;
+  blurSamples: number;
+}> = {
+  low: {
+    maxPixelRatio: 1, samples: 0, shadowMapSize: 512, shadowRadius: 3,
+    shadows: false, bloom: false, bloomStrength: 0.72, bloomRadius: 0.62,
+    bloomThreshold: 0.88, environmentIntensity: 0.18, blurSamples: 2,
+  },
+  standard: {
+    maxPixelRatio: 2, samples: 4, shadowMapSize: 2048, shadowRadius: 3,
+    shadows: true, bloom: true, bloomStrength: 0.72, bloomRadius: 0.62,
+    bloomThreshold: 0.88, environmentIntensity: 0.18, blurSamples: 8,
+  },
+  high: {
+    maxPixelRatio: 3, samples: 8, shadowMapSize: 4096, shadowRadius: 4,
+    shadows: true, bloom: true, bloomStrength: 1.05, bloomRadius: 0.75,
+    bloomThreshold: 0.78, environmentIntensity: 0.32, blurSamples: 8,
+  },
+};
+
 export interface RenderState {
   towers: Tower[];
   enemies: Enemy[];
@@ -425,6 +457,7 @@ export class Renderer3D {
   private cameraAngle = 0;
   private nightFactor = 1;
   private highContrast = false;
+  private quality: GraphicsQuality = 'standard';
   private currentTheme: LevelTheme | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -435,22 +468,22 @@ export class Renderer3D {
     this.updateCamera();
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, QUALITY_PRESETS.standard.maxPixelRatio));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.VSMShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.95;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.scene.environmentIntensity = 0.18;
+    this.scene.environmentIntensity = QUALITY_PRESETS.standard.environmentIntensity;
 
     this.hemi = new THREE.HemisphereLight(0xcfe0b8, 0x28331f, 1.05);
     this.scene.add(this.hemi);
     this.sun = new THREE.DirectionalLight(0xffe9c4, 1.15);
     this.sun.position.set(12, 22, 10);
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
-    this.sun.shadow.radius = 3;
-    this.sun.shadow.blurSamples = 8;
+    this.sun.shadow.mapSize.set(QUALITY_PRESETS.standard.shadowMapSize, QUALITY_PRESETS.standard.shadowMapSize);
+    this.sun.shadow.radius = QUALITY_PRESETS.standard.shadowRadius;
+    this.sun.shadow.blurSamples = QUALITY_PRESETS.standard.blurSamples;
     this.sun.shadow.camera.left = -18;
     this.sun.shadow.camera.right = 18;
     this.sun.shadow.camera.top = 14;
@@ -485,10 +518,11 @@ export class Renderer3D {
 
     this.setupEnvironment();
     const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
-    const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: 4 });
+    const standard = QUALITY_PRESETS.standard;
+    const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: standard.samples });
     this.composer = new EffectComposer(this.renderer, target);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.72, 0.62, 0.88);
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), standard.bloomStrength, standard.bloomRadius, standard.bloomThreshold);
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
 
@@ -553,6 +587,39 @@ export class Renderer3D {
   private applyContrast() {
     // 灯光与曝光由天气系统每帧统一施加，避免被 atmosphere 覆盖；此处仅同步状态
     this.weather.setHighContrast(this.highContrast);
+  }
+
+  /** 画质模式：标准保持原有观感，低配关闭泛光/阴影/超采样，高配增强泛光、反射与阴影精度 */
+  setQuality(mode: GraphicsQuality) {
+    if (mode === this.quality) return;
+    const preset = QUALITY_PRESETS[mode];
+    this.quality = mode;
+
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, preset.maxPixelRatio);
+    this.renderer.setPixelRatio(pixelRatio);
+    this.composer.setPixelRatio(pixelRatio);
+    for (const target of [this.composer.renderTarget1, this.composer.renderTarget2]) {
+      if (target.samples !== preset.samples) {
+        target.samples = preset.samples;
+        target.dispose();
+      }
+    }
+    this.bloomPass.enabled = preset.bloom;
+    this.bloomPass.strength = preset.bloomStrength;
+    this.bloomPass.radius = preset.bloomRadius;
+    this.bloomPass.threshold = preset.bloomThreshold;
+    this.scene.environmentIntensity = preset.environmentIntensity;
+
+    this.sun.castShadow = preset.shadows;
+    this.renderer.shadowMap.needsUpdate = true;
+    this.sun.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
+    this.sun.shadow.radius = preset.shadowRadius;
+    this.sun.shadow.blurSamples = preset.blurSamples;
+    this.sun.shadow.map?.dispose();
+    this.sun.shadow.map = null;
+    this.sun.shadow.needsUpdate = true;
+
+    this.resize();
   }
 
   /** 把天气状态映射到地面材质与夜间辉光强度 */
@@ -630,6 +697,7 @@ export class Renderer3D {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.composer.setPixelRatio(this.renderer.getPixelRatio());
     this.composer.setSize(w, h);
   }
 
