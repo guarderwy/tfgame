@@ -2,11 +2,17 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <link rel="icon" href="data:," />
     <title>前线防线 · Frontline Defense</title>
   </head>
   <body>
+    <div id="splash">
+      <div class="splash-mark">FD</div>
+      <div class="splash-title">前线防线</div>
+      <div class="splash-sub">FRONTLINE DEFENSE</div>
+      <div class="splash-bar"><i></i></div>
+    </div>
     <div id="app">
       <header class="topbar">
         <div class="brand">
@@ -25,7 +31,10 @@
         </div>
 
         <div class="top-actions">
-          <select id="level-select" aria-label="选择关卡"></select>
+          <details class="tool-menu" id="level-menu">
+            <summary id="level-label" aria-label="选择关卡">第 1 关</summary>
+            <div id="level-grid" class="menu-pop level-grid"></div>
+          </details>
 
           <details class="tool-menu">
             <summary>视图</summary>
@@ -128,6 +137,11 @@
                 <h2 id="result-title">关卡完成</h2>
                 <div id="result-stars" class="result-stars" hidden></div>
                 <p id="result-desc"></p>
+                <div class="result-stats">
+                  <div class="rstat"><span>击杀</span><strong id="rstat-kills">0</strong></div>
+                  <div class="rstat"><span>漏怪</span><strong id="rstat-leaked">0</strong></div>
+                  <div class="rstat"><span>用时</span><strong id="rstat-time">0:00</strong></div>
+                </div>
                 <div class="result-actions">
                   <button id="btn-retry" class="btn">重试本关</button>
                   <button id="btn-next" class="btn btn-primary">下一关</button>

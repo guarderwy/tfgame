@@ -13,4 +13,12 @@ export default defineConfig({
     port: 4173,
     strictPort: true,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        // three.js 体积大且版本稳定，拆成独立 chunk 利用浏览器长期缓存
+        manualChunks: { three: ['three'] },
+      },
+    },
+  },
 });

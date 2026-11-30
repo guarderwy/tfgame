@@ -13,6 +13,10 @@ import type { EnemyType, Point, SpawnGroup, TargetMode, TowerType, WeatherKind }
 
 const $ = (id: string) => document.getElementById(id)!;
 
+/** 触屏/移动设备检测：主输入为手指（coarse pointer）即视为触屏 */
+const isTouchDevice = () =>
+  typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+
 const WEATHER_LABELS: Record<WeatherKind, string> = {
   snow: '飘雪', rain: '细雨', sandstorm: '沙暴', thunderstorm: '雷暴', fireflies: '萤火虫', fog: '浓雾',
   hail: '冰雹', aurora: '极光', ash: '火山灰', acidrain: '酸雨', meteor: '陨石雨',
@@ -125,6 +129,10 @@ export class Game {
   private killCombo = 0;
   private lastKillTime = 0;
   private lastGold = -1;
+  // 单次作战统计：结算弹窗战报（击杀 / 漏怪 / 用时）
+  private runKills = 0;
+  private runLeaked = 0;
+  private runStartTime = 0;
   // 进度持久化：最高解锁关卡 + 各关最佳星级
   private unlocked = 1;
   private stars: Record<number, number> = {};
@@ -176,6 +184,11 @@ export class Game {
     this.showTab('build');
     this.bindModals();
     this.bindEvents();
+    // 触屏设备把键盘提示换成手势提示
+    if (isTouchDevice()) {
+      const hint = document.querySelector('.view-hint');
+      if (hint) hint.textContent = '双指缩放 · 双指旋转视角 · 点选建造 · 再点取消';
+    }
     this.loadLevel(this.unlocked); // 从最高解锁关卡继续
     this.lastTime = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
@@ -304,10 +317,11 @@ export class Game {
   private restoreQuality(): GraphicsQuality {
     try {
       const mode = localStorage.getItem('tfgame:graphicsQuality');
-      return mode === 'low' || mode === 'high' ? mode : 'standard';
-    } catch {
-      return 'standard';
-    }
+      if (mode === 'low' || mode === 'high' || mode === 'standard') return mode;
+    } catch { /* 忽略隐私模式限制 */ }
+    // 首次进入（无存档）：触屏/移动设备默认低配，桌面保持标准；
+    // 用户在菜单里手动选择后会持久化，之后不再自动干预
+    return isTouchDevice() ? 'low' : 'standard';
   }
 
   private persistDisplaySettings() {
@@ -395,20 +409,27 @@ export class Game {
   }
 
   private fillLevelSelect() {
-    const sel = $('level-select') as HTMLSelectElement;
-    sel.addEventListener('change', () => this.loadLevel(Number(sel.value)));
+    $('level-grid').addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest('.lv-btn') as HTMLButtonElement | null;
+      if (!btn || btn.disabled) return;
+      const id = Number(btn.dataset.level);
+      if (id !== this.level.id) this.loadLevel(id);
+      ($('level-menu') as HTMLDetailsElement).open = false;
+    });
     this.refreshLevelOptions();
   }
 
+  /** 关卡选择网格：编号 + 星级，全部关卡可自由选择，同时同步顶栏当前关卡文案 */
   private refreshLevelOptions() {
-    const sel = $('level-select') as HTMLSelectElement;
-    const current = Number(sel.value) || this.unlocked;
-    sel.innerHTML = LEVELS.map((l) => {
+    $('level-grid').innerHTML = LEVELS.map((l) => {
       const stars = this.stars[l.id] ?? 0;
-      const suffix = stars > 0 ? ` ${'★'.repeat(stars)}` : '';
-      return `<option value="${l.id}">第 ${l.id} 关 · ${l.name}${suffix}</option>`;
+      const active = l.id === this.level.id ? ' active' : '';
+      const starHtml = stars > 0
+        ? `<span class="lv-stars">${'★'.repeat(stars)}<i>${'★'.repeat(3 - stars)}</i></span>`
+        : '<span class="lv-stars none">···</span>';
+      return `<button type="button" class="lv-btn${active}" data-level="${l.id}" title="第 ${l.id} 关 · ${l.name}"><strong>${l.id}</strong>${starHtml}</button>`;
     }).join('');
-    sel.value = String(Math.max(1, current));
+    $('level-label').textContent = `第 ${this.level.id} 关 · ${this.level.name}`;
   }
 
   private buildTowerList() {
@@ -626,6 +647,10 @@ export class Game {
     this.canvas.addEventListener('mousemove', (e) => {
       this.hoverTile = this.view.getTileFromEvent(e);
     });
+    // 触屏没有 hover：单指拖动时同步建造预览位置
+    this.canvas.addEventListener('pointermove', (e) => {
+      if (e.pointerType !== 'mouse') this.hoverTile = this.view.getTileFromEvent(e);
+    });
     this.canvas.addEventListener('mouseleave', () => { this.hoverTile = null; });
     this.canvas.addEventListener('click', (e) => {
       const tile = this.view.getTileFromEvent(e);
@@ -776,10 +801,13 @@ export class Game {
     this.paused = false;
     this.lastGold = -1;
     this.killCombo = 0;
+    this.runKills = 0;
+    this.runLeaked = 0;
+    this.runStartTime = performance.now();
     $('fx-layer').replaceChildren();
     $('btn-pause').textContent = '暂停';
     $('btn-pause').classList.remove('active');
-    ($('level-select') as HTMLSelectElement).value = String(lv.id);
+    this.refreshLevelOptions();
     $('result').classList.add('hidden');
     this.view.buildLevel(this.groundPaths, this.waterPaths, this.pathTiles, lv.theme);
     this.audio.setPaused(false);
@@ -1101,6 +1129,7 @@ export class Game {
     if (e.hp <= 0) {
       e.dead = true;
       this.gold += e.bounty;
+      this.runKills++;
       this.floatText(e.x, e.y, e.kind === 'air' ? 2 : 1.3, `+${e.bounty}`, '#ffd36e', true);
       this.burst(e.x, e.y, 0.35, e.size > 12 ? 12 : 5, '#ffcf82', 65, 0.1, 0.45);
       if (e.size > 12) {
@@ -1281,6 +1310,7 @@ export class Game {
   private reachBase(e: Enemy) {
     e.dead = true;
     this.lives -= e.damage;
+    this.runLeaked++;
     this.effects.push({ x: e.x, y: e.y, z: 0.5, r: 6, maxR: 30, life: 0.5, maxLife: 0.5, color: '#e35d5d', kind: 'ring' });
     this.burst(e.x, e.y, 0.5, 10, '#e35d5d', 80, 0.12, 0.6);
     this.audio.leak();
@@ -1513,6 +1543,11 @@ export class Game {
     this.view.cinematicFocus(base.x, base.y);
     this.view.shake(win ? 0.05 : 0.18);
     $('result-title').textContent = win ? '防线守住了' : '基地失守';
+    // 战报统计：击杀 / 漏怪 / 用时（胜负通用）
+    const secs = Math.max(1, Math.round((performance.now() - this.runStartTime) / 1000));
+    $('rstat-kills').textContent = String(this.runKills);
+    $('rstat-leaked').textContent = String(this.runLeaked);
+    $('rstat-time').textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
     const starsEl = $('result-stars');
     if (win) {
       // 解锁下一关并记录最佳星级（按剩余生命比例评定）
@@ -1523,9 +1558,13 @@ export class Game {
       this.refreshLevelOptions();
       this.uiCache.towerKey = '';
       this.syncTowerList();
+      // 星星逐个「砸落」入场，空星静态置灰
       starsEl.hidden = false;
-      starsEl.innerHTML =
-        `<span>${'★'.repeat(stars)}</span><span class="dim">${'★'.repeat(3 - stars)}</span>`;
+      starsEl.innerHTML = Array.from({ length: 3 }, (_, i) =>
+        i < stars
+          ? `<span class="star lit" style="animation-delay:${(0.15 + i * 0.2).toFixed(2)}s">★</span>`
+          : '<span class="star dim">★</span>',
+      ).join('');
       $('result-desc').textContent = `第 ${this.level.id} 关「${this.level.name}」完成，剩余基地生命 ${this.lives}。`;
     } else {
       starsEl.hidden = true;

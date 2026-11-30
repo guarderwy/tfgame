@@ -137,7 +137,8 @@ function wavesFor(level: number): Wave[] {
           ? 3 + Math.floor(level / 12) + Math.floor(i / 2)
           : 2 + Math.floor(level / 15) + Math.floor(i / 3);
       // 多路线关卡按路线数分摊兵力，避免三地面三水道时总压力翻倍
-      count = Math.max(1, Math.round(count * (tuning.count ?? 1) / Math.sqrt(lanesFor)));
+      // 保底 2 个：精锐单位经过低密度关卡系数折算后也不至于孤零零出场
+      count = Math.max(2, Math.round(count * (tuning.count ?? 1) / Math.sqrt(lanesFor)));
       count = Math.min(20, count);
       const interval = type === 'ship' || type === 'hovercraft' || type === 'destroyer' ? 1.5
         : type === 'submarine' ? 1.2
