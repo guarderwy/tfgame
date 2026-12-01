@@ -59,6 +59,12 @@ const toZ = (py: number) => py / TILE - ROWS / 2;
 const tileX = (tx: number) => tx + 0.5 - COLS / 2;
 const tileZ = (ty: number) => ty + 0.5 - ROWS / 2;
 const toWorldRange = (px: number) => px / TILE;
+
+// 水路单位视觉尺寸：适度缩小以免在窄水道上互相遮挡，碰撞间距由 WATER_SPACING_BONUS 单独保证
+const WATER_MODEL_SCALE: Partial<Record<EnemyType, number>> = {
+  ship: 0.76, hovercraft: 0.8, submarine: 0.82, destroyer: 0.74,
+};
+
 const UP = new THREE.Vector3(0, 1, 0);
 const TMP_V3 = new THREE.Vector3(); // 模块级复用向量，热路径禁止 new
 const alignYAxis = (obj: THREE.Object3D, dx: number, dz: number) => {
@@ -345,6 +351,22 @@ function glowMat(color: number | string, intensity = 0.9) {
 
 function metalMat(color: number | string, metalness = 0.6, roughness = 0.4) {
   return new THREE.MeshStandardMaterial({ color, metalness, roughness });
+}
+
+/** 水路单位统一提亮：甲板/艇体更醒目，阴影处仍保留少量结构对比 */
+function brightenWaterModel(group: THREE.Group) {
+  group.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+    materials.forEach((material) => {
+      if (!(material instanceof THREE.MeshStandardMaterial) || material.userData.waterBrightened) return;
+      material.color.offsetHSL(0, -0.06, 0.14);
+      material.emissive.copy(material.color).multiplyScalar(0.3);
+      material.emissiveIntensity = Math.max(material.emissiveIntensity ?? 0, 0.28);
+      material.userData.waterBrightened = true;
+      material.needsUpdate = true;
+    });
+  });
 }
 
 const patternTextures = new Map<string, THREE.CanvasTexture>();
@@ -2207,7 +2229,7 @@ export class Renderer3D {
       // 现代攻击型核潜艇风格（093型）：拉长水滴线型艇体、前置流线型指挥台围壳 +
       // 围壳舵、艇艉十字舵、单轴单桨（螺旋桨随航速旋转）
       const hullMaps = surfaceMaps({ key: 'hull', panels: 5, grain: 0.22, roughnessBase: 0.55, roughnessEdge: 0.28, metalnessBase: 0.28, metalnessEdge: 0.3 });
-      const subMat = mat('#4c5666', {
+      const subMat = mat('#6f8499', {
         normalMap: hullMaps.normal, roughnessMap: hullMaps.roughness, metalnessMap: hullMaps.metalness,
         roughness: 0.5, metalness: 0.45,
       });
@@ -2292,6 +2314,7 @@ export class Renderer3D {
       g.add(marker);
     }
     this.decorateEnemy(g, e);
+    if (e.kind === 'water') brightenWaterModel(g);
     if (e.boss) { g.userData.crown = this.addBossCrown(g, e); g.scale.setScalar(1.18); }
     Object.assign(g.userData, { prevAngle: e.angle });
     return g;
@@ -2422,7 +2445,7 @@ export class Renderer3D {
       if (!mesh) {
         // 优先从对象池取同类实体，池空才新建
         mesh = this.enemyPool.get(this.poolKey(e.type, e.boss))?.pop() ?? this.createEnemy(e);
-        mesh.scale.setScalar(e.boss ? 1.18 : 1);
+        mesh.scale.setScalar((WATER_MODEL_SCALE[e.type] ?? 1) * (e.boss ? 1.18 : 1));
         const crown = mesh.userData.crown as THREE.Group | undefined;
         if (crown) crown.visible = e.boss;
         this.enemyMeshes.set(e, mesh);
@@ -2487,10 +2510,12 @@ export class Renderer3D {
       }
 
       const bar = this.barMeshes.get(e)!;
+      const waterScale = WATER_MODEL_SCALE[e.type] ?? 1;
       const barY = e.type === 'drone' ? 0.72 : e.type === 'helicopter' ? 0.65 : e.kind === 'air' ? 1.9
         : e.type === 'strider' ? 1.9 : e.type === 'mech' ? 1.4
-        : e.type === 'destroyer' ? 1.35 : e.type === 'ship' ? 0.92 : e.type === 'submarine' ? 0.55
-        : e.type === 'hovercraft' ? 0.72 : e.type === 'tank' ? 1.05 : 0.95;
+        : e.type === 'destroyer' ? 1.35 * waterScale : e.type === 'ship' ? 0.92 * waterScale
+        : e.type === 'submarine' ? 0.55 * waterScale
+        : e.type === 'hovercraft' ? 0.72 * waterScale : e.type === 'tank' ? 1.05 : 0.95;
       bar.position.set(toX(e.x), barY + (e.boss ? 0.55 : 0), toZ(e.y));
       bar.quaternion.copy(this.camera.quaternion);
       const ratio = Math.max(0, e.hp / e.maxHp);

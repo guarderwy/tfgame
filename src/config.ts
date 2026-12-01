@@ -99,6 +99,9 @@ export const UPGRADE_FACTOR = {
 export const SELL_REFUND = 0.6;
 export const MAX_LEVEL = 3;
 
+// 水路单位模型缩小后仍保留宽松队列间距，避免舰船在水道上前后贴在一起
+export const WATER_SPACING_BONUS = 18;
+
 // 索敌优先级：每座炮塔独立设置，「最前」保持原有默认行为
 export const TARGET_MODES: { id: TargetMode; label: string; desc: string }[] = [
   { id: 'first', label: '最前', desc: '优先攻击最接近基地的敌人（默认）' },

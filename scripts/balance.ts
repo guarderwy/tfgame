@@ -1,6 +1,6 @@
 import {
   BASE_TILE, COLS, difficultyScale, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
-  TILE, TOWER_CONFIG, TOWER_UNLOCK, UPGRADE_FACTOR, WAVE_BREAK_BONUS,
+  TILE, TOWER_CONFIG, TOWER_UNLOCK, UPGRADE_FACTOR, WATER_SPACING_BONUS, WAVE_BREAK_BONUS,
   WAVE_CLEAR_BONUS_BASE, WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, tileToPixel,
 } from '../src/config.ts';
 import { LEVELS } from '../src/levels.ts';
@@ -248,7 +248,8 @@ class Sim {
       for (let i = 1; i < list.length; i++) {
         const leader = list[i - 1];
         const follower = list[i];
-        const gap = (leader.footprint + follower.footprint) * 0.5 + 8;
+        const gap = (leader.footprint + follower.footprint) * 0.5
+          + (leader.kind === 'water' ? WATER_SPACING_BONUS : 8);
         const limit = leader.traveled - gap;
         if (follower.traveled > limit) this.placeOnPath(follower, limit);
       }

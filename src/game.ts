@@ -2,7 +2,7 @@ import {
   BASE_TILE, COLS, difficultyScale, DIFFICULTY_TUNING, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
   normalizeDifficulty, TARGET_MODE_LABEL, TARGET_MODES, TILE, TOWER_CONFIG, TOWER_ORDER, TOWER_UNLOCK, UPGRADE_FACTOR, isTowerUnlocked,
   WAVE_BREAK_BONUS, WAVE_BREAK_SECONDS, WAVE_CLEAR_BONUS_BASE,
-  WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, starsFor, tileToPixel,
+  WAVE_CLEAR_BONUS_PER_LEVEL, WATER_SPACING_BONUS, WIDTH, starsFor, tileToPixel,
 } from './config';
 import { LEVELS } from './levels';
 import { Renderer3D } from './renderer3d';
@@ -10,7 +10,12 @@ import type { GraphicsQuality } from './renderer3d';
 import type { Difficulty } from './config';
 import { AudioKit } from './audio';
 import type { Enemy, Effect, NavalMine, Particle, PathData, Projectile, SpawnTask, Tower } from './gameTypes';
-import type { EnemyType, Point, SpawnGroup, TargetMode, TowerType, WeatherKind } from './types';
+import type { EnemyType, LevelDef, Point, SpawnGroup, TargetMode, TowerType, WeatherKind } from './types';
+import {
+  createTestLevel, DEFAULT_TEST_CONFIG, ENEMY_ORDER, loadTestConfig, normalizeTestConfig,
+  randomizeTestConfig, saveTestConfig, testConfigSummary,
+} from './testLevel';
+import type { TestLevelConfig } from './testLevel';
 
 const $ = (id: string) => document.getElementById(id)!;
 
@@ -114,6 +119,11 @@ export class Game {
   private showFps = false;
   private quality: GraphicsQuality = 'standard';
   private difficulty: Difficulty = 'standard';
+  // 测试关卡：配置 + 由配置生成的关卡定义，normal 关卡进度与其完全隔离
+  private testConfig: TestLevelConfig = loadTestConfig();
+  private testLevel: LevelDef | null = null;
+  private endlessSpawn: { tasks: SpawnTask[]; index: number; cycleStart: number; cycleLength: number } | null = null;
+  private endlessSpawned = 0;
   private fpsFrames = 0;
   private fpsElapsed = 0;
   private buildType: TowerType | null = null;
@@ -142,7 +152,7 @@ export class Game {
   private elCache = new Map<string, HTMLElement>();
   private towerCards: HTMLButtonElement[] = [];
   private uiCache = {
-    level: -1, gold: -1, lives: -1, wave: '', status: '', progress: -1,
+    level: '', gold: '', lives: '', wave: '', status: '', progress: -1,
     remaining: -1, startState: '', upgradeKey: '', towerKey: '', weather: '',
   };
   private readonly onVisibility = () => {
@@ -182,6 +192,7 @@ export class Game {
     this.buildTowerList();
     this.buildPriorityOptions();
     this.buildEnemyCodex();
+    this.buildTestConfigUI();
     this.fillLevelSelect();
     this.bindTabs();
     this.showTab('build');
@@ -192,7 +203,9 @@ export class Game {
       const hint = document.querySelector('.view-hint');
       if (hint) hint.textContent = '双指缩放 · 双指旋转视角 · 点选建造 · 再点取消';
     }
-    this.loadLevel(this.unlocked); // 从最高解锁关卡继续
+    // 上次停留在测试关卡则继续测试，否则从最高解锁关卡继续
+    if (this.restoreTestActive()) this.enterTestLevel(false);
+    else this.loadLevel(this.unlocked);
     this.lastTime = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
     window.addEventListener('pagehide', this.destroy);
@@ -214,7 +227,27 @@ export class Game {
     this.audio.dispose();
   };
 
-  private get level() { return LEVELS[this.levelIndex]; }
+  private get level(): LevelDef { return this.testLevel ?? LEVELS[this.levelIndex]; }
+  private get isTest() { return this.testLevel !== null; }
+  /** 测试关卡开放全部武器，方便自由验证任意兵种与防御组合 */
+  private get unlockLevel() { return this.isTest ? LEVELS.length : this.level.id; }
+  private get infiniteGold() { return this.isTest && this.testConfig.goldInfinite; }
+  private get infiniteLives() { return this.isTest && this.testConfig.livesInfinite; }
+  private canAfford(cost: number) { return this.infiniteGold || this.gold >= cost; }
+  private spendGold(cost: number) { if (!this.infiniteGold) this.gold -= cost; }
+  private addGold(amount: number) { if (!this.infiniteGold) this.gold += amount; }
+
+  private restoreTestActive() {
+    try { return localStorage.getItem('tfgame:testActive') === '1'; } catch { return false; }
+  }
+
+  private persistTestActive() {
+    try { localStorage.setItem('tfgame:testActive', this.isTest ? '1' : '0'); } catch { /* 忽略隐私模式限制 */ }
+  }
+
+  private nextTestSeed() {
+    return 1 + Math.floor(Math.random() * 2147483646);
+  }
 
   private loadProgress() {
     try {
@@ -447,14 +480,14 @@ export class Game {
         : '<span class="lv-stars none">···</span>';
       return `<button type="button" class="lv-btn${active}" data-level="${l.id}" title="第 ${l.id} 关 · ${l.name}"><strong>${l.id}</strong>${starHtml}</button>`;
     }).join('');
-    $('level-label').textContent = `第 ${this.level.id} 关 · ${this.level.name}`;
+    $('level-label').textContent = this.isTest ? '测试关卡' : `第 ${this.level.id} 关 · ${this.level.name}`;
   }
 
   private buildTowerList() {
     const list = $('tower-list');
     list.innerHTML = TOWER_ORDER.map((type, i) => {
       const c = TOWER_CONFIG[type];
-      const locked = !isTowerUnlocked(type, this.level.id);
+      const locked = !isTowerUnlocked(type, this.unlockLevel);
       const targetText = c.targets.map((t) => t === 'ground' ? '地面' : t === 'air' ? '空中' : '水路').join('/');
       const features = [c.pierceArmor ? '穿甲' : '', c.splash ? `溅射${c.splash}` : '', c.chain ? `连锁${c.chain}` : '', c.minelayer ? '定时布雷' : ''].filter(Boolean).join('·');
       return `<button class="tower-card${locked ? ' locked' : ''}" data-type="${type}" data-key="${i + 1}" style="--swatch:${c.color}"${locked ? ' disabled aria-disabled="true"' : ''}>
@@ -472,7 +505,7 @@ export class Game {
     for (const btn of this.towerCards) {
       btn.addEventListener('click', () => {
         const type = btn.dataset.type as TowerType;
-        if (!isTowerUnlocked(type, this.level.id)) { this.flash(`第 ${TOWER_UNLOCK[type]} 关解锁`); return; }
+        if (!isTowerUnlocked(type, this.unlockLevel)) { this.flash(`第 ${TOWER_UNLOCK[type]} 关解锁`); return; }
         this.buildType = this.buildType === type ? null : type;
         if (this.buildType) this.selected = null;
         this.uiCache.towerKey = ''; // 卡片重建后强制刷新一次高亮/可负担态
@@ -581,6 +614,205 @@ export class Game {
     });
   }
 
+  /** 测试关卡配置面板：兵种多选、资源输入、无限开关与实时预览 */
+  private buildTestConfigUI() {
+    const kindText = (kind: string) => kind === 'ground' ? '地面' : kind === 'air' ? '空中' : '水路';
+    const grid = $('test-enemy-grid');
+    grid.innerHTML = ENEMY_ORDER.map((type) => {
+      const c = ENEMY_CONFIG[type];
+      return `<button type="button" class="test-enemy-chip" data-type="${type}" style="--swatch:${c.color}" aria-pressed="false"><strong>${c.name}</strong><small>${kindText(c.kind)}</small></button>`;
+    }).join('');
+    grid.querySelectorAll<HTMLButtonElement>('.test-enemy-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const type = btn.dataset.type as EnemyType;
+        const list = [...this.testConfig.enemyTypes];
+        const i = list.indexOf(type);
+        if (i >= 0) list.splice(i, 1); else list.push(type);
+        this.testConfig.enemyTypes = list;
+        this.applyTestForm(true);
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>('[data-test-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.testPreset;
+        if (preset === 'all') this.testConfig.enemyTypes = [...ENEMY_ORDER];
+        else if (preset === 'ground' || preset === 'air' || preset === 'water') {
+          this.testConfig.enemyTypes = ENEMY_ORDER.filter((t) => ENEMY_CONFIG[t].kind === preset);
+        } else this.testConfig.enemyTypes = ['infantry'];
+        this.applyTestForm(true);
+      });
+    });
+
+    const liveGold = () => this.updateLiveResource('gold');
+    const liveLives = () => this.updateLiveResource('lives');
+    $('test-gold').addEventListener('input', liveGold);
+    $('test-gold-infinite').addEventListener('change', liveGold);
+    $('test-lives').addEventListener('input', liveLives);
+    $('test-lives-infinite').addEventListener('change', liveLives);
+    (['test-count', 'test-waves', 'test-hp', 'test-troop-infinite', 'test-random-base'] as const)
+      .forEach((id) => $(id).addEventListener('change', () => this.applyTestForm(true)));
+    $('test-randomize').addEventListener('click', () => {
+      this.testConfig = randomizeTestConfig(this.testConfig);
+      saveTestConfig(this.testConfig);
+      this.syncTestForm();
+      if (this.isTest) this.enterTestLevel(true);
+      else this.flash('测试配置已随机，点击「应用并进入测试」生效');
+    });
+    $('test-reset').addEventListener('click', () => {
+      this.testConfig = { ...DEFAULT_TEST_CONFIG, enemyTypes: [...DEFAULT_TEST_CONFIG.enemyTypes] };
+      saveTestConfig(this.testConfig);
+      this.syncTestForm();
+      if (this.isTest) this.enterTestLevel(false);
+      else this.flash('测试配置已重置为默认值');
+    });
+    $('test-apply').addEventListener('click', () => {
+      this.enterTestLevel(this.testConfig.randomBase);
+      this.closeModal('test-modal');
+    });
+    this.syncTestForm();
+  }
+
+  private syncTestForm(includeInputs = true) {
+    const c = this.testConfig;
+    if (includeInputs) {
+      ($('test-gold') as HTMLInputElement).value = String(c.gold);
+      ($('test-count') as HTMLInputElement).value = String(c.count);
+      ($('test-waves') as HTMLInputElement).value = String(c.waves);
+      ($('test-hp') as HTMLInputElement).value = String(c.hpScale);
+      ($('test-lives') as HTMLInputElement).value = String(c.lives);
+      ($('test-gold-infinite') as HTMLInputElement).checked = c.goldInfinite;
+      ($('test-troop-infinite') as HTMLInputElement).checked = c.troopInfinite;
+      ($('test-lives-infinite') as HTMLInputElement).checked = c.livesInfinite;
+      ($('test-random-base') as HTMLInputElement).checked = c.randomBase;
+    }
+    $('test-enemy-grid').querySelectorAll<HTMLButtonElement>('.test-enemy-chip').forEach((btn) => {
+      const active = c.enemyTypes.includes(btn.dataset.type as EnemyType);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    ($('test-gold') as HTMLInputElement).disabled = c.goldInfinite;
+    ($('test-lives') as HTMLInputElement).disabled = c.livesInfinite || c.randomBase;
+    $('test-summary').textContent = testConfigSummary(c);
+    $('test-effective').textContent = this.testLevel
+      ? `已生效：${this.testLevel.desc}`
+      : '尚未进入测试关卡 · 点击「应用并进入测试」后，所有修改都会实时生效';
+  }
+
+  private readTestForm(): TestLevelConfig {
+    const num = (id: string, min: number, max: number, fallback: number) => {
+      const value = Number(($(`${id}`) as HTMLInputElement).value);
+      return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+    };
+    const hp = Number(($('test-hp') as HTMLInputElement).value);
+    return normalizeTestConfig({
+      ...this.testConfig,
+      gold: num('test-gold', 0, 999999, this.testConfig.gold),
+      count: num('test-count', 1, 40, this.testConfig.count),
+      waves: num('test-waves', 1, 30, this.testConfig.waves),
+      lives: num('test-lives', 1, 9999, this.testConfig.lives),
+      hpScale: Number.isFinite(hp) ? Math.max(0.1, Math.min(20, Math.round(hp * 10) / 10)) : this.testConfig.hpScale,
+      goldInfinite: ($('test-gold-infinite') as HTMLInputElement).checked,
+      livesInfinite: ($('test-lives-infinite') as HTMLInputElement).checked,
+      troopInfinite: ($('test-troop-infinite') as HTMLInputElement).checked,
+      randomBase: ($('test-random-base') as HTMLInputElement).checked,
+    });
+  }
+
+  private openTestConfig() {
+    this.syncTestForm();
+    this.openModal('test-modal');
+  }
+
+  private applyTestForm(restart: boolean) {
+    this.testConfig = this.readTestForm();
+    saveTestConfig(this.testConfig);
+    this.syncTestForm(false);
+    if (this.isTest && restart) this.enterTestLevel(this.testConfig.randomBase);
+    else if (this.isTest) this.syncAll();
+  }
+
+  /** 金币/生命输入即时改当前测试局，不重置已建造的炮塔 */
+  private updateLiveResource(kind: 'gold' | 'lives') {
+    this.testConfig = this.readTestForm();
+    saveTestConfig(this.testConfig);
+    if (this.isTest) {
+      // 重新生成关卡描述，保证预览与 HUD 在切换无限开关后立即一致
+      this.testLevel = createTestLevel(this.testConfig);
+      if (kind === 'gold') {
+        this.gold = this.infiniteGold ? 0 : this.testConfig.gold;
+        this.uiCache.gold = '';
+      } else {
+        this.lives = this.infiniteLives ? 999999 : this.testLevel.lives;
+        this.uiCache.lives = '';
+      }
+      this.uiCache.towerKey = '';
+      this.syncAll();
+    }
+    this.syncTestForm(false);
+  }
+
+  /** 进入测试关卡；randomBase 开启时每轮重新生成基地生命、地形与主题 */
+  private enterTestLevel(reroll = false) {
+    this.testConfig = this.readTestForm();
+    if (reroll && this.testConfig.randomBase) this.testConfig.seed = this.nextTestSeed();
+    saveTestConfig(this.testConfig);
+    this.testLevel = createTestLevel(this.testConfig);
+    this.loadLevel(this.levelIndex + 1, true);
+    this.syncTestForm();
+  }
+
+  private syncTestModeUI() {
+    $('btn-test-edit').classList.toggle('hidden', !this.isTest);
+    $('btn-test-stop').classList.toggle('hidden', !this.isTest);
+    $('btn-test-open').classList.toggle('active', this.isTest);
+  }
+
+  private buildEndlessTasks(groups: SpawnGroup[], start: number): SpawnTask[] {
+    const tasks: SpawnTask[] = [];
+    groups.forEach((group) => {
+      const count = this.effectiveCount(group);
+      for (let i = 0; i < count; i++) tasks.push({ time: start + group.delay + i * group.interval, group });
+    });
+    tasks.sort((a, b) => a.time - b.time);
+    return tasks;
+  }
+
+  private startEndless() {
+    const groups = this.level.waves[this.waveIndex]?.groups ?? [];
+    const start = this.waveTime + 0.25;
+    const tasks = this.buildEndlessTasks(groups, start);
+    const last = tasks.length ? tasks[tasks.length - 1].time : start;
+    this.endlessSpawn = {
+      tasks,
+      index: 0,
+      cycleStart: start,
+      cycleLength: Math.max(1, last - start + 2),
+    };
+  }
+
+  private completeWaveIfIdle() {
+    if (this.status !== 'wave' || this.schedule.length || this.endlessSpawn || this.enemies.length) return;
+    if (this.waveIndex + 1 >= this.level.waves.length) {
+      this.status = 'won';
+      this.showResult(true);
+    } else {
+      this.status = 'cleared';
+      this.countdown = WAVE_BREAK_SECONDS;
+      this.addGold(WAVE_CLEAR_BONUS_BASE + this.level.id * WAVE_CLEAR_BONUS_PER_LEVEL);
+    }
+  }
+
+  private finishTest() {
+    if (!this.isTest) return;
+    this.endlessSpawn = null;
+    this.schedule = [];
+    this.enemies = [];
+    this.projectiles = [];
+    this.status = 'won';
+    this.showResult(true);
+  }
+
   private showEnemyDetail(type: EnemyType) {
     const c = ENEMY_CONFIG[type];
     const kindText = c.kind === 'ground' ? '地面' : c.kind === 'air' ? '空中' : '水路';
@@ -626,11 +858,11 @@ export class Game {
     this.uiCache.towerKey = key;
     for (const btn of this.towerCards) {
       const type = btn.dataset.type as TowerType;
-      const locked = !isTowerUnlocked(type, this.level.id);
+      const locked = !isTowerUnlocked(type, this.unlockLevel);
       btn.classList.toggle('locked', locked);
       btn.disabled = locked;
       btn.classList.toggle('active', !locked && type === this.buildType);
-      btn.classList.toggle('unaffordable', !locked && TOWER_CONFIG[type].cost > this.gold);
+      btn.classList.toggle('unaffordable', !locked && !this.canAfford(TOWER_CONFIG[type].cost));
       const desc = btn.querySelector('.tower-desc');
       if (desc) desc.textContent = `${locked ? `第 ${TOWER_UNLOCK[type]} 关解锁 · ` : ''}${TOWER_CONFIG[type].desc}`;
       const keyEl = btn.querySelector('.tower-key');
@@ -689,6 +921,9 @@ export class Game {
       this.syncTowerList();
     });
 
+    $('btn-test-open').addEventListener('click', () => this.openTestConfig());
+    $('btn-test-edit').addEventListener('click', () => this.openTestConfig());
+    $('btn-test-stop').addEventListener('click', () => this.finishTest());
     $('btn-start').addEventListener('click', () => this.startWave(true));
     $('btn-speed').addEventListener('click', () => {
       this.speed = this.speed === 1 ? 2 : this.speed === 2 ? 3 : 1;
@@ -764,13 +999,16 @@ export class Game {
       this.sellSelected();
       this.closeModal('detail-modal');
     });
-    $('btn-retry').addEventListener('click', () => this.loadLevel(this.level.id));
+    $('btn-retry').addEventListener('click', () => {
+      if (this.isTest) this.enterTestLevel(this.testConfig.randomBase);
+      else this.loadLevel(this.level.id);
+    });
     $('btn-next').addEventListener('click', () => this.loadLevel(Math.min(LEVELS.length, this.level.id + 1)));
 
     window.addEventListener('keydown', (e) => {
       const type = TOWER_ORDER[Number(e.key) - 1];
       if (e.key >= '1' && e.key <= '9' && type) {
-        if (isTowerUnlocked(type, this.level.id)) {
+        if (isTowerUnlocked(type, this.unlockLevel)) {
           this.buildType = type;
           this.showTab('build');
           this.syncTowerList();
@@ -800,7 +1038,10 @@ export class Game {
     });
   }
 
-  private loadLevel(id: number) {
+  private loadLevel(id: number, keepTest = false) {
+    if (!keepTest) this.testLevel = null;
+    this.endlessSpawn = null;
+    this.endlessSpawned = 0;
     this.levelIndex = Math.max(0, Math.min(LEVELS.length - 1, id - 1));
     const lv = this.level;
     this.groundPaths = lv.ground.map(makePath);
@@ -808,10 +1049,16 @@ export class Game {
     this.pathTiles = new Set<string>();
     [...this.groundPaths, ...this.waterPaths].forEach((p) => p.tiles.forEach(([x, y]) => this.pathTiles.add(key(x, y))));
 
-    // 难度补偿：简单/标准难度提高初始金币与基地生命，困难保持原值
-    const bonus = DIFFICULTY_TUNING[this.difficulty];
-    this.gold = Math.round(lv.gold * bonus.gold);
-    this.lives = Math.round(lv.lives * bonus.lives);
+    if (this.isTest) {
+      // 测试关卡严格使用配置值，不叠加难度补偿；无限选项以 0 表示"不扣减"
+      this.gold = this.infiniteGold ? 0 : this.testConfig.gold;
+      this.lives = this.infiniteLives ? 999999 : lv.lives;
+    } else {
+      // 难度补偿：简单/标准难度提高初始金币与基地生命，困难保持原值
+      const bonus = DIFFICULTY_TUNING[this.difficulty];
+      this.gold = Math.round(lv.gold * bonus.gold);
+      this.lives = Math.round(lv.lives * bonus.lives);
+    }
     this.waveIndex = -1;
     this.status = 'ready';
     this.towers = [];
@@ -827,6 +1074,9 @@ export class Game {
     this.countdown = 0;
     this.paused = false;
     this.lastGold = -1;
+    this.uiCache.status = '';
+    this.uiCache.startState = '';
+    this.uiCache.wave = '';
     this.killCombo = 0;
     this.runKills = 0;
     this.runLeaked = 0;
@@ -835,11 +1085,13 @@ export class Game {
     $('btn-pause').textContent = '暂停';
     $('btn-pause').classList.remove('active');
     this.refreshLevelOptions();
+    this.syncTestModeUI();
+    this.persistTestActive();
     $('result').classList.add('hidden');
     this.view.buildLevel(this.groundPaths, this.waterPaths, this.pathTiles, lv.theme);
     this.audio.setPaused(false);
     this.audio.playMusicForLevel(lv.id);
-    this.showBanner(`第 ${lv.id} 关 · ${lv.name}`, lv.desc);
+    this.showBanner(this.isTest ? '测试关卡 · 自定义配置' : `第 ${lv.id} 关 · ${lv.name}`, lv.desc);
     this.syncAll();
   }
 
@@ -856,14 +1108,14 @@ export class Game {
 
   private tryBuild(tx: number, ty: number, type: TowerType) {
     const cfg = TOWER_CONFIG[type];
-    if (!isTowerUnlocked(type, this.level.id)) { this.flash(`第 ${TOWER_UNLOCK[type]} 关解锁`); return; }
+    if (!isTowerUnlocked(type, this.unlockLevel)) { this.flash(`第 ${TOWER_UNLOCK[type]} 关解锁`); return; }
     if (!this.canBuild(tx, ty)) { this.flash('此处无法建造'); return; }
     const pos = tileToPixel(tx, ty);
     if (cfg.minelayer && !this.nearestWaterPoint(pos.x, pos.y, cfg.range)) {
       this.flash('射程内没有水路，水雷布设器无法工作');
       return;
     }
-    if (this.gold < cfg.cost) { this.flash('金币不足'); return; }
+    if (!this.canAfford(cfg.cost)) { this.flash('金币不足'); return; }
     const tower: Tower = {
       id: ++this.id, type, targetMode: this.targetDefaults[type] ?? 'first',
       level: 1, tx, ty, x: pos.x, y: pos.y,
@@ -872,7 +1124,7 @@ export class Game {
     };
     this.towers.push(tower);
     this.towerAt.set(key(tx, ty), tower);
-    this.gold -= cfg.cost;
+    this.spendGold(cfg.cost);
     this.selected = tower;
     this.buildType = null;
     this.audio.build();
@@ -889,8 +1141,8 @@ export class Game {
     const t = this.selected;
     if (!t || t.level >= MAX_LEVEL) return;
     const cost = this.upgradeCost(t);
-    if (this.gold < cost) { this.flash('金币不足'); return; }
-    this.gold -= cost;
+    if (!this.canAfford(cost)) { this.flash('金币不足'); return; }
+    this.spendGold(cost);
     t.totalCost += cost;
     t.level += 1;
     t.damage *= UPGRADE_FACTOR.damage;
@@ -908,7 +1160,7 @@ export class Game {
   private sellSelected() {
     const t = this.selected;
     if (!t) return;
-    this.gold += Math.round(t.totalCost * SELL_REFUND);
+    this.addGold(Math.round(t.totalCost * SELL_REFUND));
     this.towers = this.towers.filter((x) => x.id !== t.id);
     this.mines = this.mines.filter((m) => m.ownerId !== t.id);
     this.towerAt.delete(key(t.tx, t.ty));
@@ -977,6 +1229,8 @@ export class Game {
 
   /** 按难度折算编组数量；非首领编组保底 5 个，保证任意难度下每支编队都有足够的兵力 */
   private effectiveCount(group: SpawnGroup): number {
+    // 测试关卡严格采用配置的兵力数值，不受全局难度缩放与 5 人保底影响
+    if (this.isTest) return group.count;
     const scale = DIFFICULTY_TUNING[this.difficulty].count;
     if (group.boss) return group.count;
     return Math.max(5, Math.round(group.count * scale));
@@ -985,8 +1239,8 @@ export class Game {
   private startWave(manual: boolean) {
     if (this.status === 'wave' || this.status === 'won' || this.status === 'lost') return;
     if (manual && this.status === 'cleared') {
-      this.gold += WAVE_BREAK_BONUS;
-      this.flash(`提前出击 +${WAVE_BREAK_BONUS} 金币`);
+      this.addGold(WAVE_BREAK_BONUS);
+      this.flash(this.infiniteGold ? '提前出击（金币无限）' : `提前出击 +${WAVE_BREAK_BONUS} 金币`);
     }
     if (this.waveIndex + 1 >= this.level.waves.length) return; // 波次已耗尽，防止重复点击溢出计数
     this.waveIndex += 1;
@@ -998,9 +1252,13 @@ export class Game {
       for (let i = 0; i < count; i++) tasks.push({ time: group.delay + i * group.interval, group });
     });
     tasks.sort((a, b) => a.time - b.time);
-    this.schedule = tasks;
+    const endless = this.isTest && this.testConfig.troopInfinite;
+    this.schedule = endless ? [] : tasks;
     this.waveTime = 0;
+    this.endlessSpawn = null;
+    this.endlessSpawned = 0;
     this.status = 'wave';
+    if (endless) this.startEndless();
     this.audio.wave();
     this.syncAll();
   }
@@ -1016,12 +1274,15 @@ export class Game {
       path = makeAirPath();
     }
     if (!path) return;
-    const hpMul = DIFFICULTY_TUNING[this.difficulty].hp;
-    const hp = cfg.hp * group.hpScale * difficultyScale(this.level.id) * hpMul;
+    // 测试关卡的生命倍率完全由配置决定，不叠加全局难度/关卡成长
+    const hpMul = this.isTest ? 1 : DIFFICULTY_TUNING[this.difficulty].hp;
+    const levelScale = this.isTest ? 1 : difficultyScale(this.level.id);
+    const strength = group.hpScale * levelScale * hpMul;
+    const hp = cfg.hp * strength;
     this.enemies.push({
       id: ++this.id, type: group.type, kind: cfg.kind, x: path.points[0].x, y: path.points[0].y,
       hp, maxHp: hp, armor: cfg.armor, speed: cfg.speed,
-      bounty: Math.round(cfg.bounty * (0.85 + 0.25 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) * hpMul - 1)))),
+      bounty: Math.round(cfg.bounty * (0.85 + 0.25 * Math.sqrt(Math.max(0, strength - 1)))),
       damage: Math.max(1, Math.round(cfg.damage * Math.min(1, group.hpScale))), size: cfg.size * (group.boss ? 1.5 : 1),
       footprint: (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1),
       color: cfg.color, boss: !!group.boss,
@@ -1086,7 +1347,8 @@ export class Game {
       for (let i = 1; i < list.length; i++) {
         const leader = list[i - 1];
         const follower = list[i];
-        const gap = (leader.footprint + follower.footprint) * 0.5 + 8;
+        const gap = (leader.footprint + follower.footprint) * 0.5
+          + (leader.kind === 'water' ? WATER_SPACING_BONUS : 8);
         const limit = leader.traveled - gap;
         if (follower.traveled > limit) this.placeOnPath(follower, limit);
       }
@@ -1164,7 +1426,7 @@ export class Game {
     }
     if (e.hp <= 0) {
       e.dead = true;
-      this.gold += e.bounty;
+      this.addGold(e.bounty);
       this.runKills++;
       this.floatText(e.x, e.y, e.kind === 'air' ? 2 : 1.3, `+${e.bounty}`, '#ffd36e', true);
       this.burst(e.x, e.y, 0.35, e.size > 12 ? 12 : 5, '#ffcf82', 65, 0.1, 0.45);
@@ -1345,11 +1607,12 @@ export class Game {
 
   private reachBase(e: Enemy) {
     e.dead = true;
-    this.lives -= e.damage;
     this.runLeaked++;
     this.effects.push({ x: e.x, y: e.y, z: 0.5, r: 6, maxR: 30, life: 0.5, maxLife: 0.5, color: '#e35d5d', kind: 'ring' });
     this.burst(e.x, e.y, 0.5, 10, '#e35d5d', 80, 0.12, 0.6);
     this.audio.leak();
+    if (this.infiniteLives) return;
+    this.lives -= e.damage;
     if (this.lives <= 0) {
       this.lives = 0;
       this.status = 'lost';
@@ -1380,6 +1643,20 @@ export class Game {
       this.waveTime += sdt;
       while (this.schedule.length && this.schedule[0].time <= this.waveTime) {
         this.spawn(this.schedule.shift()!.group);
+      }
+      if (this.endlessSpawn) {
+        const stream = this.endlessSpawn;
+        if (!stream.tasks.length) this.endlessSpawn = null;
+        while (this.endlessSpawn && stream.index < stream.tasks.length && stream.tasks[stream.index].time <= this.waveTime) {
+          this.spawn(stream.tasks[stream.index].group);
+          this.endlessSpawned++;
+          stream.index++;
+        }
+        if (this.endlessSpawn && stream.index >= stream.tasks.length && this.waveTime >= stream.cycleStart + stream.cycleLength) {
+          stream.tasks.forEach((task) => { task.time += stream.cycleLength; });
+          stream.cycleStart += stream.cycleLength;
+          stream.index = 0;
+        }
       }
 
       const deco = this.level.theme.deco;
@@ -1493,17 +1770,7 @@ export class Game {
       this.compact(this.enemies, (e) => !e.dead);
       this.compact(this.projectiles, (p) => p.alive);
 
-      if (this.status === 'wave' && this.schedule.length === 0 && this.enemies.length === 0) {
-        if (this.waveIndex + 1 >= this.level.waves.length) {
-          this.status = 'won';
-          this.showResult(true);
-        } else {
-          this.status = 'cleared';
-          this.countdown = WAVE_BREAK_SECONDS;
-          // 清波奖励随关卡成长，保证后期升级炮塔的经济来源
-          this.gold += WAVE_CLEAR_BONUS_BASE + this.level.id * WAVE_CLEAR_BONUS_PER_LEVEL;
-        }
-      }
+      this.completeWaveIfIdle();
     }
 
     this.decayVisuals(sdt);
@@ -1570,7 +1837,7 @@ export class Game {
       hoverTile: this.hoverTile,
       pathTiles: this.pathTiles,
       mines: this.mines,
-      gold: this.gold,
+      gold: this.infiniteGold ? Number.MAX_SAFE_INTEGER : this.gold,
     });
   }
 
@@ -1585,6 +1852,17 @@ export class Game {
     $('rstat-leaked').textContent = String(this.runLeaked);
     $('rstat-time').textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
     const starsEl = $('result-stars');
+    if (this.isTest) {
+      // 测试关卡不写入解锁进度与星级，结算只展示本轮配置与战报
+      starsEl.hidden = true;
+      $('result-title').textContent = win ? '测试结束' : '基地失守';
+      $('result-desc').textContent = `${testConfigSummary(this.testConfig)} · 本轮漏怪 ${this.runLeaked}`;
+      ($('btn-next') as HTMLButtonElement).style.display = 'none';
+      $('result').classList.remove('hidden');
+      if (win) this.audio.win(); else this.audio.lose();
+      this.syncAll();
+      return;
+    }
     if (win) {
       // 解锁下一关并记录最佳星级（按剩余生命比例评定）
       this.unlocked = Math.max(this.unlocked, Math.min(LEVELS.length, this.level.id + 1));
@@ -1665,7 +1943,7 @@ export class Game {
     this.uiCache.upgradeKey = key;
     const up = this.el('btn-upgrade') as HTMLButtonElement;
     up.textContent = t.level >= MAX_LEVEL ? '已满级' : `升级 ${cost}`;
-    up.disabled = t.level >= MAX_LEVEL || this.gold < cost;
+    up.disabled = t.level >= MAX_LEVEL || !this.canAfford(cost);
   }
 
   /** 下一波兵种组成预告：按兵种聚合数量，如「机甲×3 坦克×6」 */
@@ -1679,25 +1957,30 @@ export class Game {
 
   private syncUI() {
     const c = this.uiCache;
-    if (c.level !== this.level.id) {
-      c.level = this.level.id;
-      this.el('stat-level').textContent = String(this.level.id);
+    const levelText = this.isTest ? '测' : String(this.level.id);
+    if (c.level !== levelText) {
+      c.level = levelText;
+      this.el('stat-level').textContent = levelText;
     }
-    if (c.gold !== this.gold) {
+    const goldText = this.infiniteGold ? '∞' : String(this.gold);
+    if (c.gold !== goldText) {
       const goldEl = this.el('stat-gold');
-      goldEl.textContent = String(this.gold);
-      if (c.gold >= 0) {
+      goldEl.textContent = goldText;
+      if (c.gold) {
         goldEl.classList.remove('pop');
         void goldEl.offsetWidth;
         goldEl.classList.add('pop');
       }
-      c.gold = this.gold;
+      c.gold = goldText;
     }
-    if (c.lives !== this.lives) {
-      this.el('stat-lives').textContent = String(this.lives);
-      c.lives = this.lives;
+    const livesText = this.infiniteLives ? '∞' : String(this.lives);
+    if (c.lives !== livesText) {
+      this.el('stat-lives').textContent = livesText;
+      c.lives = livesText;
     }
-    const waveText = `${Math.max(0, this.waveIndex + 1)} / ${this.level.waves.length}`;
+    const waveText = this.isTest && this.testConfig.troopInfinite
+      ? `${Math.max(1, this.waveIndex + 1)} / ∞`
+      : `${Math.max(0, this.waveIndex + 1)} / ${this.level.waves.length}`;
     if (c.wave !== waveText) {
       this.el('stat-wave').textContent = waveText;
       c.wave = waveText;
@@ -1737,7 +2020,10 @@ export class Game {
 
     const info = this.el('wave-info');
     const start = this.el('btn-start') as HTMLButtonElement;
-    if (this.status === 'wave') {
+    if (this.endlessSpawn) {
+      c.remaining = -1;
+      info.textContent = `无限出兵中 · 已生成 ${this.endlessSpawned} · 点击「结束测试」收尾`;
+    } else if (this.status === 'wave') {
       const remaining = this.enemies.length + this.schedule.length;
       if (c.remaining !== remaining) {
         info.textContent = `第 ${this.waveIndex + 1} 波进行中 · 剩余敌人 ${remaining}`;
@@ -1754,15 +2040,24 @@ export class Game {
       else if (this.status === 'lost') info.textContent = '基地失守，作战失败';
       else {
         const next = this.nextWaveText();
-        info.textContent = next ? `准备部署，点击「开始波次」 · ${next}` : '准备部署，点击「开始波次」';
+        const action = this.isTest && this.testConfig.troopInfinite ? '开始无限出兵' : '开始波次';
+        info.textContent = next ? `准备部署，点击「${action}」 · ${next}` : `准备部署，点击「${action}」`;
       }
     }
-    if (c.startState !== this.status) {
-      c.startState = this.status;
-      if (this.status === 'wave') { start.textContent = '作战中'; start.disabled = true; }
-      else if (this.status === 'cleared') { start.textContent = `提前开始 +${WAVE_BREAK_BONUS}`; start.disabled = false; }
+    const startState = this.endlessSpawn ? 'endless' : this.status;
+    if (c.startState !== startState) {
+      c.startState = startState;
+      if (startState === 'endless') { start.textContent = '持续出兵中'; start.disabled = true; }
+      else if (this.status === 'wave') { start.textContent = '作战中'; start.disabled = true; }
+      else if (this.status === 'cleared') {
+        start.textContent = this.infiniteGold ? '提前开始' : `提前开始 +${WAVE_BREAK_BONUS}`;
+        start.disabled = false;
+      }
       else if (this.status === 'won' || this.status === 'lost') { start.disabled = true; }
-      else { start.textContent = '开始波次'; start.disabled = false; }
+      else {
+        start.textContent = this.isTest && this.testConfig.troopInfinite ? '开始无限出兵' : '开始波次';
+        start.disabled = false;
+      }
     }
     this.syncTowerList();
     this.syncUpgradeButton();

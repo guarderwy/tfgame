@@ -70,6 +70,7 @@
         </div>
 
         <div class="top-actions">
+          <button id="btn-test-open" class="top-test-btn" type="button" title="自定义测试关卡配置">测试关卡</button>
           <details class="tool-menu" id="level-menu">
             <summary id="level-label" aria-label="选择关卡">第 1 关</summary>
             <div id="level-grid" class="menu-pop level-grid"></div>
@@ -201,6 +202,8 @@
             </div>
             <div class="stage-controls">
               <div class="view-hint">滚轮缩放 · Q/E 旋转 · 右键取消建造 · <kbd>F</kbd> 切换宽屏</div>
+              <button id="btn-test-edit" class="btn hidden" type="button">测试配置</button>
+              <button id="btn-test-stop" class="btn hidden" type="button">结束测试</button>
               <button id="btn-start" class="btn btn-primary btn-lg">开始波次</button>
             </div>
           </div>
@@ -240,6 +243,60 @@
               <button id="btn-upgrade" class="btn btn-primary" type="button">升级</button>
               <button id="btn-sell" class="btn" type="button">出售</button>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="test-modal" class="modal hidden">
+      <div class="modal-backdrop" data-close="test-modal"></div>
+      <div class="modal-dialog">
+        <div class="modal-head">
+          <h2>测试关卡配置</h2>
+          <button class="modal-close" data-close="test-modal" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="test-body">
+          <p class="hint">选择出兵类型并设置资源后，配置会立即作用于当前测试关卡；未进入测试时点击「应用并进入测试」开始。</p>
+
+          <section class="test-section">
+            <div class="test-section-head"><h3>出兵类型</h3><span>可多选 · 决定测试波次中的敌军</span></div>
+            <div id="test-enemy-grid" class="test-enemy-grid"></div>
+            <div class="test-presets">
+              <button type="button" data-test-preset="all">全选</button>
+              <button type="button" data-test-preset="ground">仅地面</button>
+              <button type="button" data-test-preset="air">仅空中</button>
+              <button type="button" data-test-preset="water">仅水路</button>
+              <button type="button" data-test-preset="none">仅基础</button>
+            </div>
+          </section>
+
+          <section class="test-section">
+            <div class="test-section-head"><h3>资源与基地</h3><span>数值修改后实时生效</span></div>
+            <div class="test-fields">
+              <label class="test-field"><span>初始金币</span><input id="test-gold" type="number" min="0" max="999999" step="50" inputmode="numeric"></label>
+              <label class="test-field"><span>每波兵力</span><input id="test-count" type="number" min="1" max="40" step="1" inputmode="numeric"></label>
+              <label class="test-field"><span>波次数量</span><input id="test-waves" type="number" min="1" max="30" step="1" inputmode="numeric"></label>
+              <label class="test-field"><span>生命倍率</span><input id="test-hp" type="number" min="0.1" max="20" step="0.1" inputmode="decimal"></label>
+              <label class="test-field"><span>基地生命</span><input id="test-lives" type="number" min="1" max="9999" step="1" inputmode="numeric"></label>
+            </div>
+            <div class="test-toggles">
+              <label class="test-toggle"><input id="test-gold-infinite" type="checkbox"><span><strong>无限金币</strong><small>建造与升级不再扣金</small></span></label>
+              <label class="test-toggle"><input id="test-troop-infinite" type="checkbox"><span><strong>无限兵力</strong><small>持续出兵，波次不会结束</small></span></label>
+              <label class="test-toggle"><input id="test-lives-infinite" type="checkbox"><span><strong>基地生命无限</strong><small>漏怪不扣基地生命</small></span></label>
+              <label class="test-toggle"><input id="test-random-base" type="checkbox"><span><strong>基地参数随机</strong><small>每次进入测试随机生命与地形</small></span></label>
+            </div>
+          </section>
+
+          <section class="test-section test-preview">
+            <div class="test-section-head"><h3>配置预览</h3><span>当前选择会在关卡中实时应用</span></div>
+            <p id="test-summary" class="test-summary"></p>
+            <p id="test-effective" class="test-effective"></p>
+          </section>
+
+          <div class="test-actions">
+            <button id="test-randomize" class="btn" type="button">随机配置</button>
+            <button id="test-reset" class="btn" type="button">重置默认</button>
+            <button id="test-apply" class="btn btn-primary" type="button">应用并进入测试</button>
           </div>
         </div>
       </div>
