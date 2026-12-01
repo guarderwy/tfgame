@@ -1,7 +1,7 @@
 import {
   BASE_TILE, COLS, difficultyScale, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
   TILE, TOWER_CONFIG, TOWER_UNLOCK, UPGRADE_FACTOR, WATER_SPACING_BONUS, WAVE_BREAK_BONUS,
-  WAVE_CLEAR_BONUS_BASE, WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, tileToPixel,
+  WAVE_CLEAR_BONUS_BASE, WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, tileToPixel, towerTargetsKind,
 } from '../src/config.ts';
 import { LEVELS } from '../src/levels.ts';
 import type { Enemy, NavalMine, PathData, Projectile, SpawnTask, Tower } from '../src/gameTypes.ts';
@@ -263,7 +263,7 @@ class Sim {
     for (const e of this.enemies) {
       if (e.dead) continue;
       if (e.x < 0 || e.x > WIDTH || e.y < 0 || e.y > HEIGHT) continue;
-      if (!TOWER_CONFIG[t.type].targets.includes(e.kind)) continue;
+      if (!towerTargetsKind(t.type, e.kind)) continue;
       const dist = Math.hypot(e.x - t.x, e.y - t.y);
       if (dist > t.range) continue;
       const remaining = e.path.length - e.traveled;
@@ -363,7 +363,7 @@ class Sim {
 
   detonateMine(mine: NavalMine) {
     for (const e of this.enemies) {
-      if (e.dead || e.kind !== 'water') continue;
+      if (e.dead || !towerTargetsKind('mine', e.kind)) continue;
       if (Math.hypot(e.x - mine.x, e.y - mine.y) <= mine.splash) this.damageEnemy(e, mine.damage);
     }
   }
@@ -374,17 +374,20 @@ class Sim {
     const py = p.lastY;
     if (p.splash > 0) {
       for (const e of this.enemies) {
-        if (!e.dead && Math.hypot(e.x - px, e.y - py) <= p.splash) this.damageEnemy(e, p.damage, p.pierceArmor);
+        if (e.dead || !towerTargetsKind(p.type, e.kind)) continue;
+        if (Math.hypot(e.x - px, e.y - py) <= p.splash) this.damageEnemy(e, p.damage, p.pierceArmor);
       }
     } else {
       let hitAny = false;
-      if (p.target && !p.target.dead && Math.hypot(p.target.x - px, p.target.y - py) <= 18) {
+      if (p.target && !p.target.dead && towerTargetsKind(p.type, p.target.kind)
+          && Math.hypot(p.target.x - px, p.target.y - py) <= 18) {
         this.damageEnemy(p.target, p.damage, p.pierceArmor);
         hitAny = true;
       }
       if (p.chain > 0) {
         const candidates = this.enemies
-          .filter((e) => !e.dead && e !== p.target && Math.hypot(e.x - px, e.y - py) <= 95)
+          .filter((e) => !e.dead && towerTargetsKind(p.type, e.kind) && e !== p.target
+            && Math.hypot(e.x - px, e.y - py) <= 95)
           .sort((a, b) => Math.hypot(a.x - px, a.y - py) - Math.hypot(b.x - px, b.y - py))
           .slice(0, p.chain);
         candidates.forEach((e) => this.damageEnemy(e, p.damage * 0.6, p.pierceArmor));
@@ -464,7 +467,7 @@ class Sim {
     const detonated = new Set<number>();
     for (const mine of this.mines) {
       for (const e of this.enemies) {
-        if (e.dead || e.kind !== 'water') continue;
+        if (e.dead || !towerTargetsKind('mine', e.kind)) continue;
         if (Math.hypot(e.x - mine.x, e.y - mine.y) <= Math.max(12, e.size * 0.6)) {
           this.detonateMine(mine);
           detonated.add(mine.id);
@@ -619,7 +622,6 @@ function towerDps(type: TowerType, towerLevel: number) {
   if (type === 'flak') multiplier = 1.5;
   if (type === 'coastal') multiplier = 1.15;
   if (type === 'mine') multiplier = 2.4;
-  if (cfg.pierceArmor) multiplier *= 1.12;
   return damage * rate * multiplier;
 }
 

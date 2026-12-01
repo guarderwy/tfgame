@@ -1,4 +1,4 @@
-import type { EnemyConfig, EnemyType, TargetMode, TowerConfig, TowerType } from './types';
+import type { EnemyConfig, EnemyType, PathKind, TargetMode, TowerConfig, TowerType } from './types';
 
 export const TILE = 40;
 export const COLS = 24;
@@ -75,6 +75,11 @@ export const TOWER_CONFIG: Record<TowerType, TowerConfig> = {
     targets: ['water'], splash: 52, projectileSpeed: 0, minelayer: true,
   },
 };
+
+/** 所有武器伤害（主目标/溅射/连锁/水雷）统一按配置的目标类别生效 */
+export function towerTargetsKind(type: TowerType, kind: PathKind): boolean {
+  return TOWER_CONFIG[type].targets.includes(kind);
+}
 
 // 侧栏展示与数字键顺序：按造价升序，同价保持配置顺序
 export const TOWER_ORDER = (Object.keys(TOWER_CONFIG) as TowerType[])

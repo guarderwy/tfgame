@@ -2,7 +2,7 @@ import {
   BASE_TILE, COLS, difficultyScale, DIFFICULTY_TUNING, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
   normalizeDifficulty, TARGET_MODE_LABEL, TARGET_MODES, TILE, TOWER_CONFIG, TOWER_ORDER, TOWER_UNLOCK, UPGRADE_FACTOR, isTowerUnlocked,
   WAVE_BREAK_BONUS, WAVE_BREAK_SECONDS, WAVE_CLEAR_BONUS_BASE,
-  WAVE_CLEAR_BONUS_PER_LEVEL, WATER_SPACING_BONUS, WIDTH, starsFor, tileToPixel,
+  WAVE_CLEAR_BONUS_PER_LEVEL, WATER_SPACING_BONUS, WIDTH, starsFor, tileToPixel, towerTargetsKind,
 } from './config';
 import { LEVELS } from './levels';
 import { Renderer3D } from './renderer3d';
@@ -1362,7 +1362,7 @@ export class Game {
     for (const e of this.enemies) {
       if (e.dead) continue;
       if (e.x < 0 || e.x > WIDTH || e.y < 0 || e.y > HEIGHT) continue;
-      if (!TOWER_CONFIG[t.type].targets.includes(e.kind)) continue;
+      if (!towerTargetsKind(t.type, e.kind)) continue;
       const dist = Math.hypot(e.x - t.x, e.y - t.y);
       if (dist > t.range) continue;
       const remaining = e.path.length - e.traveled;
@@ -1512,7 +1512,7 @@ export class Game {
   private detonateMine(mine: NavalMine) {
     let triggered = false;
     for (const e of this.enemies) {
-      if (e.dead || e.kind !== 'water') continue;
+      if (e.dead || !towerTargetsKind('mine', e.kind)) continue;
       if (Math.hypot(e.x - mine.x, e.y - mine.y) <= mine.splash) {
         this.damageEnemy(e, mine.damage);
         triggered = true;
@@ -1564,7 +1564,8 @@ export class Game {
 
     if (p.splash > 0) {
       for (const e of this.enemies) {
-        if (!e.dead && Math.hypot(e.x - px, e.y - py) <= p.splash) this.damageEnemy(e, p.damage, p.pierceArmor);
+        if (e.dead || !towerTargetsKind(p.type, e.kind)) continue;
+        if (Math.hypot(e.x - px, e.y - py) <= p.splash) this.damageEnemy(e, p.damage, p.pierceArmor);
       }
       this.effects.push({
         x: px, y: py, z: hitZ, r: p.splash * 0.55, maxR: p.splash,
@@ -1576,13 +1577,15 @@ export class Game {
       this.view.shake(0.03);
     } else {
       let hitAny = false;
-      if (p.target && !p.target.dead && Math.hypot(p.target.x - px, p.target.y - py) <= 18) {
+      if (p.target && !p.target.dead && towerTargetsKind(p.type, p.target.kind)
+          && Math.hypot(p.target.x - px, p.target.y - py) <= 18) {
         this.damageEnemy(p.target, p.damage, p.pierceArmor);
         hitAny = true;
       }
       if (p.chain > 0) {
         const candidates = this.enemies
-          .filter((e) => !e.dead && e !== p.target && Math.hypot(e.x - px, e.y - py) <= 95)
+          .filter((e) => !e.dead && towerTargetsKind(p.type, e.kind) && e !== p.target
+            && Math.hypot(e.x - px, e.y - py) <= 95)
           .sort((a, b) => Math.hypot(a.x - px, a.y - py) - Math.hypot(b.x - px, b.y - py))
           .slice(0, p.chain);
         candidates.forEach((e) => {
@@ -1727,7 +1730,7 @@ export class Game {
       const detonated = new Set<number>();
       for (const mine of this.mines) {
         for (const e of this.enemies) {
-          if (e.dead || e.kind !== 'water') continue;
+          if (e.dead || !towerTargetsKind('mine', e.kind)) continue;
           if (Math.hypot(e.x - mine.x, e.y - mine.y) <= Math.max(12, e.size * 0.6)) {
             this.detonateMine(mine);
             detonated.add(mine.id);
