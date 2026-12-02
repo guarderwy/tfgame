@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "balance": "esbuild scripts/balance.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/tfgame/balance.mjs && node node_modules/.cache/tfgame/balance.mjs"
+    "balance": "esbuild scripts/balance.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/tfgame/balance.mjs && node node_modules/.cache/tfgame/balance.mjs",
+    "maps": "node scripts/maps.ts",
+    "maps:check": "node scripts/maps.ts --check"
   },
   "devDependencies": {
     "@types/three": "^0.187.0",

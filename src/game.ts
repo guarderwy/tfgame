@@ -2,7 +2,7 @@ import {
   BASE_TILE, COLS, difficultyScale, DIFFICULTY_TUNING, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
   normalizeDifficulty, TARGET_MODE_LABEL, TARGET_MODES, TILE, TOWER_CONFIG, TOWER_ORDER, TOWER_UNLOCK, UPGRADE_FACTOR, isTowerUnlocked,
   WAVE_BREAK_BONUS, WAVE_BREAK_SECONDS, WAVE_CLEAR_BONUS_BASE,
-  WAVE_CLEAR_BONUS_PER_LEVEL, WATER_SPACING_BONUS, WIDTH, starsFor, tileToPixel, towerTargetsKind,
+  WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, queueGap, starsFor, tileToPixel, towerTargetsKind,
 } from './config';
 import { LEVELS } from './levels';
 import { Renderer3D } from './renderer3d';
@@ -58,6 +58,11 @@ const UNIT_ICONS: Record<string, string> = {
 
 function key(x: number, y: number) { return `${x},${y}`; }
 
+/** 出兵点比路径起点略靠内，保证模型整体位于入口黑洞前方，不被洞口平面切开 */
+const SPAWN_ADVANCE = 24;
+
+/** 队列间距的统一口径见 config.ts 的 queueGap()：入口净空与行进中的排队共用同一把尺子 */
+
 function expandTiles(raw: number[][]): number[][] {
   const out: number[][] = [];
   const push = (x: number, y: number) => {
@@ -87,6 +92,7 @@ function makePath(raw: number[][]): PathData {
 }
 
 function makeAirPath(): PathData {
+  // 空中单位不需要入口黑洞，仍从地图外飞入
   const start: Point = { x: -40, y: 70 + Math.random() * 320 };
   const end = tileToPixel(BASE_TILE[0], BASE_TILE[1]);
   return { tiles: [], points: [start, end], length: Math.hypot(end.x - start.x, end.y - start.y) };
@@ -1263,7 +1269,8 @@ export class Game {
     this.syncAll();
   }
 
-  private spawn(group: SpawnGroup) {
+  /** 入口有单位尚未走出最小净空时保留任务，下一帧重试 */
+  private spawn(group: SpawnGroup): boolean {
     const cfg = ENEMY_CONFIG[group.type];
     let path: PathData;
     if (cfg.kind === 'ground') {
@@ -1273,24 +1280,36 @@ export class Game {
     } else {
       path = makeAirPath();
     }
-    if (!path) return;
+    if (!path) return false;
+    const footprint = (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1);
+    for (const e of this.enemies) {
+      if (e.dead || e.kind === 'air' || e.path !== path) continue;
+      const gap = queueGap(e.kind, e.footprint, cfg.kind, footprint);
+      if (e.traveled < SPAWN_ADVANCE + gap) return false;
+    }
+    const start = path.points[0];
+    const nextPoint = path.points[1];
+    const angle = nextPoint ? Math.atan2(nextPoint.y - start.y, nextPoint.x - start.x) : 0;
     // 测试关卡的生命倍率完全由配置决定，不叠加全局难度/关卡成长
     const hpMul = this.isTest ? 1 : DIFFICULTY_TUNING[this.difficulty].hp;
     const levelScale = this.isTest ? 1 : difficultyScale(this.level.id);
     const strength = group.hpScale * levelScale * hpMul;
     const hp = cfg.hp * strength;
-    this.enemies.push({
-      id: ++this.id, type: group.type, kind: cfg.kind, x: path.points[0].x, y: path.points[0].y,
+    const enemy: Enemy = {
+      id: ++this.id, type: group.type, kind: cfg.kind, x: start.x, y: start.y,
       hp, maxHp: hp, armor: cfg.armor, speed: cfg.speed,
       bounty: Math.round(cfg.bounty * (0.85 + 0.25 * Math.sqrt(Math.max(0, strength - 1)))),
       damage: Math.max(1, Math.round(cfg.damage * Math.min(1, group.hpScale))), size: cfg.size * (group.boss ? 1.5 : 1),
-      footprint: (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1),
+      footprint,
       color: cfg.color, boss: !!group.boss,
       ability: cfg.ability,
       dashTimer: cfg.ability === 'dash' ? 2 + Math.random() * 2 : 0,
       dashActive: 0,
-      path, index: 0, traveled: 0, angle: 0, dead: false,
-    });
+      path, index: 0, traveled: 0, angle, dead: false,
+    };
+    this.enemies.push(enemy);
+    this.placeOnPath(enemy, SPAWN_ADVANCE);
+    return true;
   }
 
   private placeOnPath(e: Enemy, traveled: number) {
@@ -1333,6 +1352,7 @@ export class Game {
     e.traveled = traveled;
   }
 
+  /** 同一路线按占位长度排队，追上前方单位时退回到最小净空处 */
   private enforceSpacing() {
     const lanes = new Map<PathData, Enemy[]>();
     for (const e of this.enemies) {
@@ -1347,8 +1367,7 @@ export class Game {
       for (let i = 1; i < list.length; i++) {
         const leader = list[i - 1];
         const follower = list[i];
-        const gap = (leader.footprint + follower.footprint) * 0.5
-          + (leader.kind === 'water' ? WATER_SPACING_BONUS : 8);
+        const gap = queueGap(leader.kind, leader.footprint, follower.kind, follower.footprint);
         const limit = leader.traveled - gap;
         if (follower.traveled > limit) this.placeOnPath(follower, limit);
       }
@@ -1644,16 +1663,19 @@ export class Game {
 
     if (this.status === 'wave') {
       this.waveTime += sdt;
-      while (this.schedule.length && this.schedule[0].time <= this.waveTime) {
-        this.spawn(this.schedule.shift()!.group);
+      for (let i = 0; i < this.schedule.length && this.schedule[i].time <= this.waveTime;) {
+        if (this.spawn(this.schedule[i].group)) this.schedule.splice(i, 1);
+        else i++; // 入口被占，保留任务下一帧重试，不阻塞其它路线
       }
       if (this.endlessSpawn) {
         const stream = this.endlessSpawn;
         if (!stream.tasks.length) this.endlessSpawn = null;
-        while (this.endlessSpawn && stream.index < stream.tasks.length && stream.tasks[stream.index].time <= this.waveTime) {
-          this.spawn(stream.tasks[stream.index].group);
-          this.endlessSpawned++;
-          stream.index++;
+        for (let i = stream.index; this.endlessSpawn && i < stream.tasks.length && stream.tasks[i].time <= this.waveTime;) {
+          if (this.spawn(stream.tasks[i].group)) {
+            this.endlessSpawned++;
+            if (i === stream.index) stream.index++;
+            else stream.tasks.splice(i, 1);
+          } else i++;
         }
         if (this.endlessSpawn && stream.index >= stream.tasks.length && this.waveTime >= stream.cycleStart + stream.cycleLength) {
           stream.tasks.forEach((task) => { task.time += stream.cycleLength; });

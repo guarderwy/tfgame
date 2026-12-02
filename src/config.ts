@@ -16,15 +16,44 @@ export const ENEMY_CONFIG: Record<EnemyType, EnemyConfig> = {
   plane:    { name: '飞机', hp: 90, speed: 92, armor: 2, bounty: 14, damage: 2, color: '#9fc4d8', kind: 'air', size: 10, footprint: 44 },
   drone:    { name: '无人机', hp: 80, speed: 108, armor: 2, bounty: 12, damage: 2, color: '#bcd8e8', kind: 'air', size: 8, footprint: 30, ability: 'dash' },
   helicopter:{ name: '武装直升机', hp: 220, speed: 72, armor: 6, bounty: 24, damage: 4, color: '#9dbf9a', kind: 'air', size: 12, footprint: 50, ability: 'dash' },
-  hovercraft:{ name: '气垫船', hp: 340, speed: 52, armor: 8, bounty: 26, damage: 4, color: '#8fc9cf', kind: 'water', size: 14, footprint: 58 },
-  submarine:{ name: '潜艇', hp: 440, speed: 40, armor: 13, bounty: 28, damage: 6, color: '#6e8fa8', kind: 'water', size: 13, footprint: 50, ability: 'dash' },
+  hovercraft:{ name: '气垫船', hp: 340, speed: 52, armor: 8, bounty: 26, damage: 4, color: '#8fc9cf', kind: 'water', size: 14, footprint: 46 },
+  submarine:{ name: '潜艇', hp: 440, speed: 40, armor: 13, bounty: 28, damage: 6, color: '#6e8fa8', kind: 'water', size: 13, footprint: 58, ability: 'dash' },
   tank:     { name: '坦克', hp: 430, speed: 30, armor: 15, bounty: 34, damage: 5, color: '#8f9a6a', kind: 'ground', size: 13, footprint: 54 },
-  ship:     { name: '舰船', hp: 480, speed: 26, armor: 12, bounty: 38, damage: 5, color: '#7fa7b8', kind: 'water', size: 15, footprint: 66 },
+  ship:     { name: '舰船', hp: 480, speed: 26, armor: 12, bounty: 38, damage: 5, color: '#7fa7b8', kind: 'water', size: 15, footprint: 58 },
   bomber:   { name: '轰炸机', hp: 320, speed: 56, armor: 10, bounty: 44, damage: 8, color: '#b9a6c8', kind: 'air', size: 14, footprint: 60, ability: 'regen' },
   mech:     { name: '机甲', hp: 700, speed: 36, armor: 22, bounty: 48, damage: 6, color: '#a89a72', kind: 'ground', size: 16, footprint: 60, ability: 'regen' },
-  destroyer:{ name: '驱逐舰', hp: 760, speed: 30, armor: 18, bounty: 62, damage: 8, color: '#8fa8c0', kind: 'water', size: 18, footprint: 78, ability: 'regen' },
-  strider:  { name: '步行者', hp: 1350, speed: 24, armor: 26, bounty: 95, damage: 10, color: '#c3aad9', kind: 'ground', size: 18, footprint: 72, ability: 'regen' },
+  destroyer:{ name: '驱逐舰', hp: 760, speed: 30, armor: 18, bounty: 62, damage: 8, color: '#8fa8c0', kind: 'water', size: 18, footprint: 66, ability: 'regen' },
+  strider:  { name: '步行者', hp: 1350, speed: 24, armor: 26, bounty: 95, damage: 10, color: '#c3aad9', kind: 'ground', size: 18, footprint: 60, ability: 'regen' },
 };
+
+// 同一编组内相邻两名敌人的出兵间隔（秒）：慢速重装单位拉长，避免刚出兵就叠在路口
+export const SPAWN_INTERVAL: Record<EnemyType, number> = {
+  infantry: 1.3, truck: 1.3, plane: 1.3, drone: 1.1, helicopter: 1.3,
+  hovercraft: 1.4, submarine: 1.6, tank: 2.2, ship: 2.6, bomber: 2.4,
+  mech: 2.4, destroyer: 2.8, strider: 2.6,
+};
+
+// 队列间距：同一路线上前后两名敌人之间保留的净空（像素）
+// 基础值保证地面队伍拉得开；水面舰船船体更长，额外再加一档避免前后船体贴在一起
+export const QUEUE_GAP_BASE = 10;
+export const WATER_QUEUE_GAP_BONUS = 16;
+
+/**
+ * 同一路线上前后两名敌人应保持的最小中心间距（沿路径）。
+ * 船体越长，前后错开所需的中心距越大，故按双方占位长度取半和再叠加净空。
+ * 水路额外按 √2 放大：90° 转弯时两点直线距离只有路径间距的 1/√2，
+ * 放大后即使在拐角处也保留 WATER_QUEUE_GAP_BONUS 的实际净空，避免舰船挤在一起。
+ */
+export function queueGap(
+  leaderKind: PathKind, leaderFootprint: number,
+  followerKind: PathKind, followerFootprint: number,
+): number {
+  const half = (leaderFootprint + followerFootprint) * 0.5;
+  if (leaderKind === 'water' || followerKind === 'water') {
+    return (half + WATER_QUEUE_GAP_BONUS) * Math.SQRT2;
+  }
+  return half + QUEUE_GAP_BASE;
+}
 
 // 炮塔性价比阶梯：约 0.4~0.7 DPS/金币，便宜炮塔效率高、单价低，
 // 高级炮塔绝对火力强且有特性（溅射/穿甲/连锁），形成"攒钱升级"的正向循环
@@ -103,9 +132,6 @@ export const UPGRADE_FACTOR = {
 
 export const SELL_REFUND = 0.6;
 export const MAX_LEVEL = 3;
-
-// 水路单位模型缩小后仍保留宽松队列间距，避免舰船在水道上前后贴在一起
-export const WATER_SPACING_BONUS = 18;
 
 // 索敌优先级：每座炮塔独立设置，「最前」保持原有默认行为
 export const TARGET_MODES: { id: TargetMode; label: string; desc: string }[] = [

@@ -326,6 +326,70 @@ function waterTexture(color: string): THREE.CanvasTexture {
   return terrainTexture(color, { repeat: [1, 0.2], blotches: ['#6fb4cf', '#0e4258'], speckles: ['#cfeaf4', '#12506a'], streaks: true });
 }
 
+/** 不同地形主题的漩涡形态：旋臂数量、卷曲程度与旋转速度各不相同 */
+const SPAWN_STYLES: Record<DecoKind, { arms: number; twist: number; spin: number }> = {
+  trees: { arms: 3, twist: 8, spin: 0.50 },
+  rocks: { arms: 2, twist: 10, spin: 0.42 },
+  forest: { arms: 4, twist: 7, spin: 0.58 },
+  reeds: { arms: 3, twist: 9, spin: 0.50 },
+  crates: { arms: 2, twist: 12, spin: 0.38 },
+  rails: { arms: 4, twist: 8, spin: 0.62 },
+  ruins: { arms: 3, twist: 11, spin: 0.46 },
+  desert: { arms: 2, twist: 13, spin: 0.36 },
+  snow: { arms: 4, twist: 9, spin: 0.54 },
+  city: { arms: 5, twist: 8, spin: 0.66 },
+  space: { arms: 3, twist: 14, spin: 0.72 },
+};
+
+/** 出生点贴图沿用黑洞暗色系，地面取路径色、水面取水域色做低调点缀；按主题缓存复用 */
+const spawnTextureCache = new Map<string, THREE.CanvasTexture>();
+function spawnTexture(theme: LevelTheme, kind: 'ground' | 'water'): THREE.CanvasTexture {
+  const style = SPAWN_STYLES[theme.deco] ?? SPAWN_STYLES.trees;
+  const key = `${theme.sky}|${theme.path}|${theme.water}|${theme.deco}|${kind}`;
+  const cached = spawnTextureCache.get(key);
+  if (cached) return cached;
+
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const cx = size / 2;
+  const cy = size / 2;
+  const dark = new THREE.Color(theme.sky).multiplyScalar(0.26);
+  const glow = new THREE.Color(kind === 'water' ? theme.water : theme.path);
+  glow.offsetHSL(0, 0.16, 0.26);
+  const accent = new THREE.Color(kind === 'water' ? theme.path : theme.water);
+  accent.offsetHSL(0, 0.18, 0.24);
+  const image = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (x - cx) / cx;
+      const dy = (y - cy) / cy;
+      const r = Math.hypot(dx, dy);
+      const i = (y * size + x) * 4;
+      if (r >= 1) { image.data[i + 3] = 0; continue; }
+      const a = Math.atan2(dy, dx);
+      const arm = 0.5 + 0.5 * Math.sin(a * style.arms + r * style.twist - Math.PI / 3);
+      const swirl = arm * arm;
+      const edge = Math.min(1, Math.max(0, (r - 0.24) / 0.76));
+      const strength = Math.pow(edge, 1.25) * (0.06 + swirl * 0.72);
+      const glint = Math.pow(swirl, 3) * edge * 0.28;
+      image.data[i] = (dark.r + (glow.r - dark.r) * strength + (accent.r - dark.r) * glint) * 255;
+      image.data[i + 1] = (dark.g + (glow.g - dark.g) * strength + (accent.g - dark.g) * glint) * 255;
+      image.data[i + 2] = (dark.b + (glow.b - dark.b) * strength + (accent.b - dark.b) * glint) * 255;
+      image.data[i + 3] = (r < 0.82 ? 1 : 1 - (r - 0.82) / 0.18) * 255;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  texture.center.set(0.5, 0.5);
+  texture.userData.spin = style.spin;
+  spawnTextureCache.set(key, texture);
+  return texture;
+}
+
 function mat(color: number | string, extra: THREE.MeshStandardMaterialParameters = {}) {
   return new THREE.MeshStandardMaterial({ color, roughness: 0.75, metalness: 0.12, ...extra });
 }
@@ -549,6 +613,7 @@ export class Renderer3D {
   private effectMeshes = new Map<Effect, THREE.Object3D>();
   private particleMeshes = new Map<Particle, THREE.Object3D>();
   private ripples: { mesh: THREE.Mesh; phase: number }[] = [];
+  private portalTextures: THREE.CanvasTexture[] = [];
 
   private rangeMesh: THREE.Mesh;
   private hoverMesh: THREE.Mesh;
@@ -887,6 +952,7 @@ export class Renderer3D {
     this.effectMeshes.clear();
     this.particleMeshes.clear();
     this.ripples = [];
+    this.portalTextures = [];
 
     this.scene.background = new THREE.Color(theme.sky);
     this.scene.fog = new THREE.Fog(theme.fog, 28, 68);
@@ -1104,6 +1170,49 @@ export class Renderer3D {
         lamp.position.set(tileX(tx), 0, tileZ(ty));
         this.staticGroup.add(lamp);
       });
+    }
+    this.buildPortals(groundPaths, waterPaths);
+  }
+
+  /** 在地面/水路出兵点平铺主题漩涡；空中单位不设洞口 */
+  private buildPortals(groundPaths: PathData[], waterPaths: PathData[]) {
+    const theme = this.currentTheme;
+    if (!theme) return;
+    const addPortal = (wx: number, wz: number, dirX: number, dirZ: number, kind: 'ground' | 'water') => {
+      const group = new THREE.Group();
+      // 沿路径往场内挪一点，保证椭圆后端不会越过入口围墙
+      const len = Math.hypot(dirX, dirZ) || 1;
+      group.position.set(wx + dirX / len * 0.45, 0.09, wz + dirZ / len * 0.45);
+      group.rotation.y = -Math.atan2(dirZ, dirX);
+      const texture = spawnTexture(theme, kind);
+      if (!this.portalTextures.includes(texture)) this.portalTextures.push(texture);
+      const core = new THREE.Mesh(
+        new THREE.CircleGeometry(1, 64),
+        new THREE.MeshBasicMaterial({
+          map: texture, transparent: true, opacity: 0.98, depthWrite: false,
+          side: THREE.DoubleSide, toneMapped: false,
+        }),
+      );
+      core.rotation.x = -Math.PI / 2;
+      core.scale.set(0.78, 0.44, 1);
+      core.renderOrder = 2;
+      group.add(core);
+      this.staticGroup.add(group);
+    };
+
+    const addAtPathStart = (path: PathData, kind: 'ground' | 'water') => {
+      const start = path.points[0];
+      const next = path.points[1] ?? { x: start.x + 40, y: start.y };
+      addPortal(toX(start.x), toZ(start.y), toX(next.x) - toX(start.x), toZ(next.y) - toZ(start.y), kind);
+    };
+    groundPaths.forEach((p) => addAtPathStart(p, 'ground'));
+    waterPaths.forEach((p) => addAtPathStart(p, 'water'));
+  }
+
+  /** 各主题漩涡按自己的速度持续转动 */
+  private updatePortals() {
+    for (const texture of this.portalTextures) {
+      texture.rotation = this.clock * (texture.userData.spin as number ?? 0.5);
     }
   }
 
@@ -2441,11 +2550,12 @@ export class Renderer3D {
       }
     }
     enemies.forEach((e) => {
+      const baseScale = (WATER_MODEL_SCALE[e.type] ?? 1) * (e.boss ? 1.18 : 1);
       let mesh = this.enemyMeshes.get(e);
       if (!mesh) {
         // 优先从对象池取同类实体，池空才新建
         mesh = this.enemyPool.get(this.poolKey(e.type, e.boss))?.pop() ?? this.createEnemy(e);
-        mesh.scale.setScalar((WATER_MODEL_SCALE[e.type] ?? 1) * (e.boss ? 1.18 : 1));
+        mesh.scale.setScalar(baseScale);
         const crown = mesh.userData.crown as THREE.Group | undefined;
         if (crown) crown.visible = e.boss;
         this.enemyMeshes.set(e, mesh);
@@ -2462,6 +2572,7 @@ export class Renderer3D {
           : e.kind === 'ground' ? Math.abs(Math.sin(this.clock * 8 + e.id)) * 0.03
             : Math.sin(this.clock * 1.6 + e.id) * 0.02;
       mesh.position.set(toX(e.x), baseY + bob, toZ(e.y));
+      mesh.scale.setScalar(baseScale);
       mesh.rotation.y = Math.PI / 2 - e.angle;
       // 地面单位行走摇摆，水面单位缓慢摇晃，增强生命感
       if (e.kind === 'ground') mesh.rotation.z = Math.sin(this.clock * 9 + e.id) * 0.035;
@@ -2950,6 +3061,7 @@ export class Renderer3D {
       mesh.scale.setScalar(0.6 + k * 1.5);
       (mesh.material as THREE.MeshBasicMaterial).opacity = 0.5 * (1 - k);
     });
+    this.updatePortals();
     if (this.cameraShake > 0 || this.cinematicT > 0) {
       this.cameraShake *= 0.84;
       if (this.cameraShake < 0.002) this.cameraShake = 0;

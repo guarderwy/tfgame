@@ -1,7 +1,9 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   BASE_TILE, COLS, difficultyScale, ENEMY_CONFIG, HEIGHT, MAX_LEVEL, ROWS, SELL_REFUND,
-  TILE, TOWER_CONFIG, TOWER_UNLOCK, UPGRADE_FACTOR, WATER_SPACING_BONUS, WAVE_BREAK_BONUS,
-  WAVE_CLEAR_BONUS_BASE, WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, tileToPixel, towerTargetsKind,
+  TILE, TOWER_CONFIG, TOWER_UNLOCK, UPGRADE_FACTOR, WAVE_BREAK_BONUS,
+  WAVE_CLEAR_BONUS_BASE, WAVE_CLEAR_BONUS_PER_LEVEL, WIDTH, queueGap, tileToPixel, towerTargetsKind,
 } from '../src/config.ts';
 import { LEVELS } from '../src/levels.ts';
 import type { Enemy, NavalMine, PathData, Projectile, SpawnTask, Tower } from '../src/gameTypes.ts';
@@ -35,6 +37,14 @@ function mulberry32(seed: number) {
 }
 
 function key(x: number, y: number) { return `${x},${y}`; }
+
+// 出兵点比路径起点略靠内，保证模型整体位于入口前方不被切开（与 game.ts 一致）
+const SPAWN_ADVANCE = 24;
+// 地面入口最小净空
+const ENTRY_CLEARANCE = 46;
+// 水路按船体尺寸留出间隔
+const WATER_GAP_RATIO = 0.72;
+const WATER_MIN_GAP = 28;
 
 function expandTiles(raw: number[][]): number[][] {
   const out: number[][] = [];
@@ -173,25 +183,37 @@ class Sim {
     this.status = 'wave';
   }
 
-  spawn(group: SpawnTask['group']) {
+  spawn(group: SpawnTask['group']): boolean {
     const cfg = ENEMY_CONFIG[group.type];
     let path: PathData;
     if (cfg.kind === 'ground') path = this.groundPaths[group.lane % this.groundPaths.length];
     else if (cfg.kind === 'water') path = this.waterPaths[group.lane % this.waterPaths.length];
     else path = makeAirPath(this.rng);
-    if (!path) return;
+    if (!path) return false;
+    const footprint = (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1);
+    // 入口净空：与 game.ts 一致，入口被占时保留本次出兵稍后重试
+    for (const e of this.enemies) {
+      if (e.dead || e.kind === 'air' || e.path !== path) continue;
+      const clearance = cfg.kind === 'water'
+        ? SPAWN_ADVANCE + Math.max(WATER_MIN_GAP, Math.max(e.footprint ?? e.size * 2, footprint) * WATER_GAP_RATIO)
+        : ENTRY_CLEARANCE;
+      if (e.traveled < clearance) return false;
+    }
     const hp = cfg.hp * group.hpScale * difficultyScale(this.level.id);
-    this.enemies.push({
+    const enemy: Enemy = {
       id: ++this.id, type: group.type, kind: cfg.kind, x: path.points[0].x, y: path.points[0].y,
       hp, maxHp: hp, armor: cfg.armor, speed: cfg.speed,
       bounty: Math.round(cfg.bounty * (0.85 + 0.25 * Math.sqrt(Math.max(0, group.hpScale * difficultyScale(this.level.id) - 1)))),
       damage: Math.max(1, Math.round(cfg.damage * Math.min(1, group.hpScale))), size: cfg.size * (group.boss ? 1.5 : 1),
-      footprint: (cfg.footprint ?? cfg.size * 2) * (group.boss ? 1.3 : 1),
+      footprint,
       color: cfg.color, boss: !!group.boss, ability: cfg.ability,
       dashTimer: cfg.ability === 'dash' ? 2 + this.rng() * 2 : 0,
       dashActive: 0, path, index: 0, traveled: 0, angle: 0, dead: false,
-    });
+    };
+    this.enemies.push(enemy);
+    this.placeOnPath(enemy, SPAWN_ADVANCE);
     this.spawned += 1;
+    return true;
   }
 
   placeOnPath(e: Enemy, traveled: number) {
@@ -248,8 +270,7 @@ class Sim {
       for (let i = 1; i < list.length; i++) {
         const leader = list[i - 1];
         const follower = list[i];
-        const gap = (leader.footprint + follower.footprint) * 0.5
-          + (leader.kind === 'water' ? WATER_SPACING_BONUS : 8);
+        const gap = queueGap(leader.kind, leader.footprint, follower.kind, follower.footprint);
         const limit = leader.traveled - gap;
         if (follower.traveled > limit) this.placeOnPath(follower, limit);
       }
@@ -415,7 +436,11 @@ class Sim {
     }
     if (this.status !== 'wave') return;
     this.waveTime += dt;
-    while (this.schedule.length && this.schedule[0].time <= this.waveTime) this.spawn(this.schedule.shift()!.group);
+    // 入口被占时保留本次出兵，下一帧重试（与 game.ts 一致，不阻塞其它路线）
+    for (let i = 0; i < this.schedule.length && this.schedule[i].time <= this.waveTime;) {
+      if (this.spawn(this.schedule[i].group)) this.schedule.splice(i, 1);
+      else i++;
+    }
 
     for (const e of this.enemies) {
       if (e.dead) continue;
@@ -798,9 +823,190 @@ function simulate(level: LevelDef, seed: number, policyName: PolicyName): RunRes
 const SEEDS = (process.env.BALANCE_SEEDS ?? '11,29,47,83,101').split(',').map(Number).filter(Number.isFinite);
 const POLICY_NAMES: PolicyName[] = ['frugal', 'average', 'strong'];
 
+/**
+ * 重新标定模式：为每关搜索初始金币/基地生命的倍率，使验收指标回到目标区间。
+ * 地图布局调整会改变各路线的可布防程度，难度需要重新对齐。
+ *
+ * 用法：BALANCE_TUNE=1 npm run balance           仅输出每关建议的金币/生命
+ *      BALANCE_TUNE=1 BALANCE_TUNE_WRITE=1 npm run balance   标定后直接写回 src/levels.ts
+ *
+ * 搜索分四步，避免全网格暴力枚举：
+ *   1. 现状体检：用正式种子评估当前配置，达标的关卡直接保留；
+ *   2. 金币粗扫：生命不变，扫一遍金币倍率，按接近目标排序保留若干候选；
+ *   3. 生命细调：对候选金币扫生命倍率，收集全部候选并按改动幅度排序；
+ *   4. 全种子复核：按顺序用全部种子验证候选，命中第一个真正达标的方案。
+ *      第 4 步不可省略——扫描只用部分种子，某些配置在部分种子上达标、
+ *      在全部种子上仍会掉胜率。
+ */
+function evaluatePolicy(level: LevelDef, policyName: PolicyName, seeds: number[]) {
+  const runs = seeds.map((seed) => simulate(level, seed, policyName));
+  const winRate = runs.filter((r) => r.win).length / runs.length;
+  const avgLife = runs.reduce((s, r) => s + (r.win ? r.lifeRatio : 0), 0) / runs.length;
+  const star3 = runs.filter((r) => r.win && r.stars === 3).length / runs.length;
+  return { winRate, avgLife, star3 };
+}
+
+interface TuneMetrics {
+  winRate: number;
+  avgLife: number;
+  star3: number;
+}
+
+/** 与主校验一致的目标区间：普通策略全胜、剩余生命 30%~72%、3 星率不超过 35% */
+function meetsTarget(m: TuneMetrics) {
+  return m.winRate >= 1 && m.avgLife >= 0.32 && m.avgLife <= 0.7 && m.star3 <= 0.35;
+}
+
+/** 距离目标区间的代价，越小越接近 */
+function targetDistance(m: TuneMetrics) {
+  let d = 0;
+  if (m.winRate < 1) d += (1 - m.winRate) * 8;
+  if (m.avgLife < 0.32) d += (0.32 - m.avgLife) * 4;
+  if (m.avgLife > 0.7) d += (m.avgLife - 0.7) * 4;
+  if (m.star3 > 0.35) d += (m.star3 - 0.35) * 3;
+  return d;
+}
+
+const TUNE_GOLD_GRID = [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.25, 1.4, 1.6, 1.8, 2, 2.4];
+const TUNE_LIVES_GRID = [0.6, 0.7, 0.8, 0.9, 1, 1.15, 1.3, 1.5];
+const TUNE_GOLD_KEEP = 6;
+const TUNE_VERIFY_LIMIT = 8;
+
+interface TuneCandidate {
+  gold: number;
+  lives: number;
+  gm: number;
+  lm: number;
+  score: number;
+}
+
+function tuneLevels() {
+  const scanSeeds = SEEDS.slice(0, 3);
+  const goldOf = (level: LevelDef, gm: number) => Math.max(80, Math.round(level.gold * gm));
+  const livesOf = (level: LevelDef, lm: number) => Math.max(6, Math.round(level.lives * lm));
+  const variant = (level: LevelDef, gm: number, lm: number): LevelDef => ({
+    ...level,
+    gold: goldOf(level, gm),
+    lives: livesOf(level, lm),
+  });
+
+  console.log('关卡 | 原金币→新金币 | 原生命→新生命 | 生命 3星率(普通) | 胜率(高手)');
+  const out: Record<number, { gold: number; lives: number }> = {};
+  const tuneFrom = Number(process.env.BALANCE_TUNE_FROM ?? 1);
+  const tuneTo = Number(process.env.BALANCE_TUNE_TO ?? LEVELS.length);
+
+  for (const level of LEVELS.filter((l) => l.id >= tuneFrom && l.id <= tuneTo)) {
+    // 1. 现状体检：已达标就保持原样，避免无谓改动
+    const curAvg = evaluatePolicy(level, 'average', SEEDS);
+    const curStrong = evaluatePolicy(level, 'strong', SEEDS);
+    if (meetsTarget(curAvg) && curStrong.winRate >= 1) {
+      out[level.id] = { gold: level.gold, lives: level.lives };
+      console.log(
+        `${String(level.id).padStart(2)} | ${level.gold}→${level.gold} | ${level.lives}→${level.lives} | ` +
+          `保持 | 生命 ${(curAvg.avgLife * 100).toFixed(1)}%`,
+      );
+      continue;
+    }
+
+    // 2. 金币粗扫（生命不变），保留最接近目标的若干候选
+    const goldScan = TUNE_GOLD_GRID.map((gm) => {
+      const m = evaluatePolicy(variant(level, gm, 1), 'average', scanSeeds);
+      return { gm, d: targetDistance(m) };
+    }).sort((a, b) => a.d - b.d);
+    const goldCandidates = goldScan.slice(0, TUNE_GOLD_KEEP).map((c) => c.gm);
+
+    // 3. 生命细调：收集全部候选组合
+    //    排序以「接近目标程度」为主：过易的关卡需要降金币/降生命，过难的关卡需要加资源，
+    //    两种方向都要能被优先验证，因此不能只按改动幅度排序。
+    const candidates: TuneCandidate[] = [];
+    for (const gm of goldCandidates) {
+      for (const lm of TUNE_LIVES_GRID) {
+        const lv = variant(level, gm, lm);
+        const avg = evaluatePolicy(lv, 'average', scanSeeds);
+        const d = targetDistance(avg);
+        const change = Math.abs(gm - 1) * 2 + Math.abs(lm - 1);
+        candidates.push({
+          gold: lv.gold,
+          lives: lv.lives,
+          gm,
+          lm,
+          // 距离目标越近越优先；同样接近时取改动更小的方案
+          score: d * 100 + change,
+        });
+      }
+    }
+    candidates.sort((a, b) => a.score - b.score);
+
+    // 4. 全种子复核：按顺序验证，第一个真正达标的方案即为结果
+    let picked: TuneCandidate | null = null;
+    let verifyAvg = curAvg;
+    let verifyStrong = curStrong;
+    const tried: string[] = [];
+    for (const cand of candidates.slice(0, TUNE_VERIFY_LIMIT)) {
+      const lv = { ...level, gold: cand.gold, lives: cand.lives };
+      const avg = evaluatePolicy(lv, 'average', SEEDS);
+      const strong = evaluatePolicy(lv, 'strong', SEEDS);
+      if (!meetsTarget(avg) || strong.winRate < 1) {
+        tried.push(`${cand.gold}/${cand.lives}(${(avg.winRate * 100).toFixed(0)}%)`);
+        continue;
+      }
+      picked = cand;
+      verifyAvg = avg;
+      verifyStrong = strong;
+      break;
+    }
+
+    if (!picked) {
+      // 无达标方案：保留现状并明确报告，交由人工调整波次/难度而非硬塞一个不达标值
+      out[level.id] = { gold: level.gold, lives: level.lives };
+      console.log(
+        `${String(level.id).padStart(2)} | ${level.gold}→${level.gold} | ${level.lives}→${level.lives} | ` +
+          `未找到达标方案（已尝试 ${tried.join(' ') || '无'}）`,
+      );
+      continue;
+    }
+
+    out[level.id] = { gold: picked.gold, lives: picked.lives };
+    console.log(
+      `${String(level.id).padStart(2)} | ${level.gold}→${picked.gold} | ${level.lives}→${picked.lives} | ` +
+        `生命 ${(verifyAvg.avgLife * 100).toFixed(1)}% 3星 ${(verifyAvg.star3 * 100).toFixed(0)}% | ` +
+        `高手胜率 ${(verifyStrong.winRate * 100).toFixed(0)}%`,
+    );
+  }
+
+  console.log('\nJSON:');
+  console.log(JSON.stringify(out));
+
+  if (process.env.BALANCE_TUNE_WRITE === '1') {
+    applyEconomy(out);
+    console.log('已写回 src/levels.ts');
+  }
+}
+
+/** 把标定出的金币/生命写回 src/levels.ts */
+function applyEconomy(tuned: Record<number, { gold: number; lives: number }>) {
+  // 脚本会被 esbuild 打包到 node_modules/.cache，import.meta.url 不再指向源码目录，
+  // 因此以进程工作目录（项目根）为准
+  const file = resolve(process.cwd(), 'src/levels.ts');
+  const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+  let id = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const idMatch = /^\s*id:\s*(\d+)/.exec(lines[i]);
+    if (idMatch) id = Number(idMatch[1]);
+    const t = tuned[id];
+    if (!t) continue;
+    lines[i] = lines[i].replace(/gold:\s*\d+/, `gold: ${t.gold}`).replace(/lives:\s*\d+/, `lives: ${t.lives}`);
+  }
+  writeFileSync(file, lines.join('\n'), 'utf8');
+}
+
 function fmt(n: number, digits = 0) { return n.toFixed(digits); }
 
 function main() {
+  if (process.env.BALANCE_TUNE === '1') {
+    tuneLevels();
+    return;
+  }
   const only = process.argv[2] ? Number(process.argv[2]) : null;
   const from = Number(process.env.BALANCE_FROM ?? 1);
   const to = Number(process.env.BALANCE_TO ?? LEVELS.length);

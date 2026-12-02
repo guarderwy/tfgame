@@ -88,7 +88,9 @@ function rng(seed: number) {
 }
 
 function spawnInterval(type: EnemyType): number {
-  if (type === 'ship' || type === 'hovercraft' || type === 'destroyer') return 1.8;
+  if (type === 'ship') return 2.5;
+  if (type === 'destroyer') return 2.6;
+  if (type === 'hovercraft') return 1.4;
   if (type === 'submarine') return 1.5;
   if (type === 'strider' || type === 'mech' || type === 'bomber') return 2.4;
   if (type === 'tank') return 2;
