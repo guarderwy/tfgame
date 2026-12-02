@@ -37,12 +37,14 @@ export const SPAWN_INTERVAL: Record<EnemyType, number> = {
 // 基础值保证地面队伍拉得开；水面舰船船体更长，额外再加一档避免前后船体贴在一起
 export const QUEUE_GAP_BASE = 10;
 export const WATER_QUEUE_GAP_BONUS = 16;
+// 90° 转弯时两点直线距离约为沿路径间距的 1/√2；1.1 倍进一步收紧直线队列，
+// 大体积舰船在拐角可能轻微贴近。
+const WATER_CORNER_FACTOR = 1.1;
 
 /**
  * 同一路线上前后两名敌人应保持的最小中心间距（沿路径）。
  * 船体越长，前后错开所需的中心距越大，故按双方占位长度取半和再叠加净空。
- * 水路额外按 √2 放大：90° 转弯时两点直线距离只有路径间距的 1/√2，
- * 放大后即使在拐角处也保留 WATER_QUEUE_GAP_BONUS 的实际净空，避免舰船挤在一起。
+ * 水路按 WATER_CORNER_FACTOR 放大，抵消转弯处的弦长缩短，避免舰船贴在一起。
  */
 export function queueGap(
   leaderKind: PathKind, leaderFootprint: number,
@@ -50,7 +52,7 @@ export function queueGap(
 ): number {
   const half = (leaderFootprint + followerFootprint) * 0.5;
   if (leaderKind === 'water' || followerKind === 'water') {
-    return (half + WATER_QUEUE_GAP_BONUS) * Math.SQRT2;
+    return (half + WATER_QUEUE_GAP_BONUS) * WATER_CORNER_FACTOR;
   }
   return half + QUEUE_GAP_BASE;
 }
